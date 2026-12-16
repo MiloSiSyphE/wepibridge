@@ -122,8 +122,8 @@ class ToolsHubActivity : AppCompatActivity() {
                     val res = EmailSender.sendEmail(
                         config = emailConfig.copy(enabled = true),
                         to = targetTo,
-                        subject = "[微信群聊助手] 测试邮件",
-                        bodyText = "这是一封来自 Pixel 本地微信群聊助手的测试邮件。收到此邮件说明发件通道已正常工作。"
+                        subject = "[WePiBridge] 测试邮件",
+                        bodyText = "这是一封来自 Pixel 本地 WePiBridge 的测试邮件。收到此邮件说明发件通道已正常工作。"
                     )
                     res.onSuccess { msg ->
                         Toast.makeText(this@ToolsHubActivity, msg, Toast.LENGTH_LONG).show()

@@ -64,7 +64,7 @@ object EmailSender {
             return Result.failure(IllegalArgumentException("收件人邮箱格式无效: $recipient"))
         }
 
-        val cleanSubject = subject.trim().ifEmpty { "微信群聊助手推送" }.take(200)
+        val cleanSubject = subject.trim().ifEmpty { "WePiBridge 推送" }.take(200)
         val cleanBody = bodyText.trim().ifEmpty { "（无正文内容）" }
 
         return if (config.provider.equals(EmailConfig.PROVIDER_RESEND, ignoreCase = true)) {

@@ -125,7 +125,7 @@ object ScheduledJobRunner {
                 val emailRes = EmailSender.sendEmail(
                     config = config.emailConfig,
                     to = job.alsoSendEmailTo,
-                    subject = "[微信群聊助手] ${job.name} (${PromptAssembler.currentDateIso()})",
+                    subject = "[WePiBridge] ${job.name} (${PromptAssembler.currentDateIso()})",
                     bodyText = finalMessage
                 )
                 emailRes.onSuccess {

@@ -207,7 +207,7 @@ object WebSearchClient {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val host = if (cjkCharRegex.containsMatchIn(query)) "zh.wikipedia.org" else "en.wikipedia.org"
         val url = "https://$host/w/api.php?action=query&list=search&format=json&utf8=1&srlimit=3&srsearch=$encoded"
-        return executeGet(url, userAgent = "WeChatBotLocal/1.1 (Android)").mapCatching { raw ->
+        return executeGet(url, userAgent = "WePiBridge/1.2 (Android)").mapCatching { raw ->
             parseWikipediaJson(raw, host)
         }
     }

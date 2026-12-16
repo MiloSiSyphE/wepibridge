@@ -7,7 +7,7 @@ data class WikiTopicMeta(
 )
 
 data class WikiRuntimeContext(
-    val appName: String = "微信群聊助手",
+    val appName: String = "WePiBridge",
     val appVersion: String = "1.1.0",
     val effectiveModel: String,
     val summaryModel: String,

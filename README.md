@@ -1,6 +1,8 @@
-# 微信群聊助手 (WeChatBot)
+# WePiBridge
 
-纯原生 Android（Kotlin）单机微信群聊 AI 自动回复与调研助手，专为闲置 Android / Google Pixel 手机打造：**监听官方微信群聊通知 -> 按群隔离三层记忆 & 渐进式知识披露 -> HTTPS 直连 OpenAI 兼容大模型 API 与实时联网搜索 -> 拟人化延迟后自动回消息**，零 Root、零 Xposed、零微信 Hook、零外部中转服务器。
+> **We**Chat × **Pi**xel **Bridge** — 纯原生 Android（Kotlin）单机微信群聊 AI 桥接与自动化助手
+
+专为闲置 Android / Google Pixel 手机打造：**监听官方微信群聊通知 -> 按群隔离三层记忆 & 渐进式知识披露 -> HTTPS 直连 OpenAI 兼容大模型 API 与实时联网搜索/单机工具 -> 拟人化延迟后自动回消息**，零 Root、零 Xposed、零微信 Hook、零外部中转服务器。
 
 ---
 
@@ -125,10 +127,10 @@
 
 ### 方式一：直接下载预编译 APK
 
-前往本仓库的 **Releases** 页面下载最新 `wechatbot-v*.apk`，通过 USB `adb` 安装（推荐使用 `adb install`，可避免 Android 13+ 侧载“受限设置”拦截）：
+前往本仓库的 **Releases** 页面下载最新 `wepibridge-v*.apk`，通过 USB `adb` 安装（推荐使用 `adb install`，可避免 Android 13+ 侧载“受限设置”拦截）：
 
 ```bash
-adb install -r wechatbot-v1.2.0-debug.apk
+adb install -r wepibridge-v1.2.0-debug.apk
 ```
 
 ### 方式二：本地源码构建（macOS / Linux）
@@ -162,14 +164,14 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ## 闲置 Pixel 挂机权限与设置清单
 
 1. **受限设置（仅非 `adb` 手动点 APK 安装时需要）**：
-   系统设置 -> 应用 -> **微信群聊助手** -> 右上角 `⋮` -> **允许受限设置**。
+   系统设置 -> 应用 -> **WePiBridge** -> 右上角 `⋮` -> **允许受限设置**。
 2. **开启通知使用权**：
-   在 App 首页点击 **开启通知使用权** -> 启用 **微信群聊 AI 回复监听**。
+   在 App 总览点击 **开启通知使用权** -> 启用 **WePiBridge 通知监听**。
 3. **开启无障碍回复兜底（微信 8.0+ 必开）**：
-   在 App 首页点击 **开启无障碍服务** -> 启用 **微信群聊自动回复辅助**。
+   在 App 总览点击 **开启无障碍服务** -> 启用 **WePiBridge 自动回复辅助**。
 4. **通知显示权限 & 电池不受限制**：
-   - 在 App 首页点击 **授予通知权限**（确保前台保活通知常驻）。
-   - 将 **微信群聊助手** 与 **微信（`com.tencent.mm`）** 的电池用量均设为 **不受限制**（也可通过 `adb shell dumpsys deviceidle whitelist +com.wechatbot.local` 与 `+com.tencent.mm` 加入 Doze 白名单）。
+   - 在 App 总览点击 **授予通知权限**（确保前台保活通知常驻）。
+   - 将 **WePiBridge** 与 **微信（`com.tencent.mm`）** 的电池用量均设为 **不受限制**（也可通过 `adb shell dumpsys deviceidle whitelist +com.wechatbot.local` 与 `+com.tencent.mm` 加入 Doze 白名单）。
    - 若 Android 14–17 长时间后台冻结微信，可在 **开发者选项 -> 暂停执行已缓存的应用** 中选择 **已停用**。
 5. **保持未锁屏（无障碍发送要求）**：
    - 方案 A：将系统 **屏幕锁定** 设为 **无（None）**（息屏时 App 可通过 `WAKE_LOCK` 自动亮屏回复）；
@@ -182,7 +184,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    - 在 **配置 → 触发与联网** 填写全局触发词、实时联网搜索开关、以及用于群内审批定时任务的 **机主微信昵称（Owner）**；
    - 在 **配置 → 防烧屏待机** 按需调整无操作自动进入待机时长（默认 5 分钟）、显示模式、新闻频道与独立亮度；
    - 在 **群聊** Tab 按需启停目标群或进入单群详情配置独立模型、人设与 Session Token 预算；在 **工具** Tab 管理定时任务、发邮件与白名单 Webhook。
-   - **OLED 护屏小贴士**：开启无障碍服务后，建议在系统「无障碍 → 微信群聊自动回复辅助」里关闭「快捷方式」悬浮球（保持服务主开关开启），避免系统悬浮球成为静止高亮像素。
+   - **OLED 护屏小贴士**：开启无障碍服务后，建议在系统「无障碍 → WePiBridge 自动回复辅助」里关闭「快捷方式」悬浮球（保持服务主开关开启），避免系统悬浮球成为静止高亮像素。
 
 ---
 

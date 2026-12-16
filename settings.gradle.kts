@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "WeChatBot"
+rootProject.name = "WePiBridge"
 include(":app")
