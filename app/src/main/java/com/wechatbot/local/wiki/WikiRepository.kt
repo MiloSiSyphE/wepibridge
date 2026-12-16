@@ -14,6 +14,7 @@ object WikiRepository {
     const val DOC_ARCHITECTURE = "architecture"
     const val DOC_MEMORY_SYSTEM = "memory_system"
     const val DOC_COMMANDS = "commands"
+    const val DOC_TOOLS = "tools"
     const val DOC_PRIVACY_LIMITS = "privacy_limits"
     const val DOC_GROUP_MEMORY = "group_memory"
 
@@ -37,6 +38,11 @@ object WikiRepository {
             id = DOC_COMMANDS,
             title = "群内指令与引用玩法",
             oneLineSummary = "记住/查看记忆/新开会话/清除记忆/遗忘全部及被引用再@用法"
+        ),
+        WikiTopicMeta(
+            id = DOC_TOOLS,
+            title = "内置单机工具与定时任务",
+            oneLineSummary = "联网搜索、网页正文抓取、定时推群提醒、SMTP/Resend发邮件、群待办与Webhook"
         ),
         WikiTopicMeta(
             id = DOC_PRIVACY_LIMITS,
@@ -185,6 +191,9 @@ object WikiRepository {
 
         DOC_COMMANDS ->
             "指令需带触发词（{{trigger_keywords}}）：记住：xxx、引用后 @ 记住、查看记忆、新开会话、清除记忆、遗忘全部；支持引用消息后再 @。"
+
+        DOC_TOOLS ->
+            "纯单机支持：实时联网搜索、网页正文抓取总结、单次/周期定时推群、SMTP/Resend发邮件、按群待办清单以及白名单Webhook。"
 
         DOC_PRIVACY_LIMITS ->
             "仅在已启用群工作，未启用群不记录旁听；API Key 与记忆仅存本地；仅读取文本通知，不支持查看图片/语音/视频。"

@@ -9,7 +9,9 @@ import androidx.core.app.NotificationCompat
 import com.wechatbot.local.config.BotConfig
 import com.wechatbot.local.config.ConfigRepository
 import com.wechatbot.local.llm.LlmApiClient
+import com.wechatbot.local.llm.LlmUsage
 import com.wechatbot.local.log.LogRepository
+import com.wechatbot.local.memory.AssembledSessionTurn
 import com.wechatbot.local.memory.ChatMessage
 import com.wechatbot.local.memory.MemoryProfileRepository
 import com.wechatbot.local.memory.MemorySummarizer
@@ -19,6 +21,17 @@ import com.wechatbot.local.memory.TokenEstimator
 import com.wechatbot.local.profile.GroupProfile
 import com.wechatbot.local.search.WebSearchClient
 import com.wechatbot.local.service.KeepAliveForegroundService
+import com.wechatbot.local.tools.ApprovalDecision
+import com.wechatbot.local.tools.EmailSender
+import com.wechatbot.local.tools.OwnerApprovalParser
+import com.wechatbot.local.tools.PlainTextFormatter
+import com.wechatbot.local.tools.ScheduledJob
+import com.wechatbot.local.tools.ScheduledJobScheduler
+import com.wechatbot.local.tools.TodoAndToolsRepository
+import com.wechatbot.local.tools.ToolDirective
+import com.wechatbot.local.tools.ToolProtocolParser
+import com.wechatbot.local.tools.UrlFetcher
+import com.wechatbot.local.tools.WebhookClient
 import com.wechatbot.local.wiki.WikiDisclosureRouter
 import com.wechatbot.local.wiki.WikiRepository
 import com.wechatbot.local.wiki.WikiRuntimeContext
@@ -31,6 +44,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -74,17 +89,16 @@ class WeChatNotificationService : NotificationListenerService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val ingestChannel = Channel<NotificationSnapshot>(capacity = Channel.UNLIMITED)
-    private val latestGroupContentIntents = ConcurrentHashMap<String, PendingIntent>()
     private val summarizingGroups = ConcurrentHashMap.newKeySet<String>()
 
     private lateinit var configRepository: ConfigRepository
     private lateinit var groupCoordinator: GroupTaskCoordinator
-    private lateinit var replyDispatchQueue: ReplyDispatchQueue
 
     override fun onCreate() {
         super.onCreate()
         WikiRepository.init(applicationContext)
         MemoryProfileRepository.init(applicationContext)
+        TodoAndToolsRepository.init(applicationContext)
         configRepository = ConfigRepository(applicationContext)
         MemoryProfileRepository.migrateLegacyWhitelistIfNeeded(configRepository.load())
 
@@ -95,11 +109,6 @@ class WeChatNotificationService : NotificationListenerService() {
             onTaskError = { groupId, err ->
                 LogRepository.error("群任务执行异常 [$groupId]: ${err.message ?: err.javaClass.simpleName}")
             }
-        )
-
-        replyDispatchQueue = ReplyDispatchQueue(
-            scope = serviceScope,
-            onLogInfo = { msg -> LogRepository.info(msg) }
         )
 
         // Stage 0: Dedicated ordered ingest coroutine off Android's Main/Binder thread.
@@ -140,9 +149,6 @@ class WeChatNotificationService : NotificationListenerService() {
         if (::groupCoordinator.isInitialized) {
             groupCoordinator.close()
         }
-        if (::replyDispatchQueue.isInitialized) {
-            replyDispatchQueue.close()
-        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -164,7 +170,6 @@ class WeChatNotificationService : NotificationListenerService() {
             return
         }
 
-        // Extract immutable snapshot quickly on Binder thread (<1ms), then offload SQLite & dispatch to IO/async stages.
         val extras = notification.extras
         val messagingStyle =
             NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(notification)
@@ -243,7 +248,11 @@ class WeChatNotificationService : NotificationListenerService() {
         )
 
         if (snapshot.contentIntent != null) {
-            latestGroupContentIntents[profile.groupId] = snapshot.contentIntent
+            GlobalReplyCoordinator.recordContentIntent(
+                groupId = profile.groupId,
+                groupName = profile.displayName,
+                intent = snapshot.contentIntent
+            )
         }
 
         if (!profile.enabled) {
@@ -257,6 +266,25 @@ class WeChatNotificationService : NotificationListenerService() {
         }
 
         val effectiveTriggers = profile.effectiveTriggerKeywords(config.triggerKeywords())
+
+        // Check Owner quote-confirmation / rejection for any pending scheduled jobs in this group
+        // BEFORE requiring @mention trigger (so Owner can simply quote and reply "确认" / "取消").
+        val pendingJobs = TodoAndToolsRepository.getPendingJobsForGroup(profile.groupId)
+        if (pendingJobs.isNotEmpty()) {
+            val approvalDecision = OwnerApprovalParser.parse(
+                extracted = extracted,
+                triggerKeywords = effectiveTriggers,
+                pendingJobs = pendingJobs,
+                ownerNames = config.ownerNames()
+            )
+            if (approvalDecision != null) {
+                dispatchTriggeredTask(snapshot, profile, extracted.sender, extracted.messageContent) { ch ->
+                    handleOwnerApprovalDecision(profile, approvalDecision, ch)
+                }
+                return
+            }
+        }
+
         val triggerResult = WeChatMessageParser.analyzeTrigger(extracted, effectiveTriggers)
 
         when (triggerResult) {
@@ -430,7 +458,8 @@ class WeChatNotificationService : NotificationListenerService() {
             return ReplyChannel.DirectRemoteInput(snapshot.remoteInputAction)
         }
 
-        val contentIntent = snapshot.contentIntent ?: latestGroupContentIntents[groupId]
+        val contentIntent = snapshot.contentIntent
+            ?: GlobalReplyCoordinator.getLatestContentIntent(groupId, groupName)
         if (contentIntent == null) {
             LogRepository.skip("[$groupName] 微信通知无 RemoteInput 也无跳转 Intent (${snapshot.replySurface})")
             return null
@@ -444,6 +473,61 @@ class WeChatNotificationService : NotificationListenerService() {
         }
 
         return ReplyChannel.AccessibilityFallback(contentIntent)
+    }
+
+    private suspend fun handleOwnerApprovalDecision(
+        profile: GroupProfile,
+        decision: ApprovalDecision,
+        replyChannel: ReplyChannel
+    ) {
+        val replyText = when (decision) {
+            is ApprovalDecision.Approve -> {
+                val approved = TodoAndToolsRepository.approveJob(decision.job.id)
+                if (approved != null) {
+                    ScheduledJobScheduler.scheduleNextAlarm(applicationContext)
+                    val nextStr = if (approved.nextRunAt > 0L) {
+                        SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(approved.nextRunAt))
+                    } else {
+                        approved.formatScheduleLabel()
+                    }
+                    LogRepository.success(
+                        "机主 [${decision.actor}] 已确认挂起定时任务 [${profile.displayName}] #${approved.id}: ${approved.name} (${approved.formatScheduleLabel()})"
+                    )
+                    buildString {
+                        append("已由机主（").append(decision.actor).append("）确认并正式挂起定时任务 #")
+                            .append(approved.id).append("：\n")
+                        append("• 任务：").append(approved.name).append('\n')
+                        append("• 频率：").append(approved.formatScheduleLabel()).append('\n')
+                        append("• 内容：").append(approved.payload).append('\n')
+                        append("• 下次执行：").append(nextStr)
+                    }
+                } else {
+                    "定时任务 #${decision.job.id} 已不存在或已被处理。"
+                }
+            }
+
+            is ApprovalDecision.Reject -> {
+                TodoAndToolsRepository.rejectPendingJob(decision.job.id)
+                LogRepository.info(
+                    "机主 [${decision.actor}] 已取消待确认定时任务 [${profile.displayName}] #${decision.job.id}: ${decision.job.name}"
+                )
+                "已按机主（${decision.actor}）指示取消待确认定时任务 #${decision.job.id}（${decision.job.name}）。"
+            }
+
+            is ApprovalDecision.Unauthorized -> {
+                LogRepository.skip(
+                    "拦截非机主 [${decision.actor}] 确认定时任务 #${decision.job.id} [${profile.displayName}]"
+                )
+                "定时任务 #${decision.job.id}（${decision.job.name}）需由机主（${decision.ownerNames.joinToString("/")}）引用确认后才能挂起生效。"
+            }
+
+            is ApprovalDecision.OwnerNotConfigured -> {
+                LogRepository.skip("尚未配置机主昵称，定时任务 #${decision.job.id} 保持待确认状态")
+                "定时任务 #${decision.job.id} 处于待确认状态，但尚未配置机主昵称。请机主先在 App「配置 → 触发与联网」填写机主昵称后再引用确认，或直接在「工具 → 定时任务」中点击批准挂起。"
+            }
+        }
+
+        sendViaDispatchQueue(profile.groupId, profile.displayName, replyChannel, replyText)
     }
 
     private suspend fun handleClearMemory(
@@ -533,6 +617,7 @@ class WeChatNotificationService : NotificationListenerService() {
         val latest = MemoryProfileRepository.getProfile(profile.groupId) ?: profile
         val stats = MemoryProfileRepository.getMemoryStats(profile.groupId)
         val activeSession = MemoryProfileRepository.getActiveSession(profile.groupId)
+        val openTodos = TodoAndToolsRepository.listTodos(profile.groupId, includeDone = false).size
         val sessionText = if (activeSession != null) {
             val docsText = activeSession.disclosedDocs.takeIf { it.isNotEmpty() }
                 ?.joinToString(", ") ?: "仅L0索引"
@@ -545,12 +630,12 @@ class WeChatNotificationService : NotificationListenerService() {
         val longTermPreview = if (latest.longTermMemory.isBlank()) {
             "暂无"
         } else {
-            "\n" + latest.longTermMemory.trim().take(320)
+            "\n" + latest.longTermMemory.trim().take(300)
         }
         val replyText = buildString {
             append("【").append(latest.displayName).append("】记忆与会话概况\n")
             append("当前会话：").append(sessionText).append('\n')
-            append("旁听缓存(L1)：").append(stats.ambientCount).append(" 条\n")
+            append("旁听缓存(L1)：").append(stats.ambientCount).append(" 条 · 未完成待办：").append(openTodos).append(" 项\n")
             append("长期记忆(L3)：").append(longTermPreview)
         }
 
@@ -596,7 +681,13 @@ class WeChatNotificationService : NotificationListenerService() {
 
         val effectiveModel = profile.effectiveModel(config.modelName)
         val todayIso = PromptAssembler.currentDateIso()
-        val fingerprint = PromptAssembler.computeProfileFingerprint(config, profile, dateIso = todayIso)
+        val enabledWebhooks = TodoAndToolsRepository.getEnabledWebhooks()
+        val fingerprint = PromptAssembler.computeProfileFingerprint(
+            globalConfig = config,
+            profile = profile,
+            dateIso = todayIso,
+            enabledWebhooks = enabledWebhooks
+        )
         val sessionMaxRounds = profile.shortTermMaxRounds
         val sessionMaxTokens = profile.sessionMaxTokens
 
@@ -620,7 +711,8 @@ class WeChatNotificationService : NotificationListenerService() {
                     profile = profile,
                     runtime = initRuntime,
                     handoffSummary = handoffSummary,
-                    dateIso = todayIso
+                    dateIso = todayIso,
+                    enabledWebhooks = enabledWebhooks
                 )
             }
         )
@@ -669,7 +761,7 @@ class WeChatNotificationService : NotificationListenerService() {
         )
         val preDisclosedDocs = preDocIds.mapNotNull { WikiRepository.renderDoc(it, runtime) }
 
-        // Optional Zero-RTT Web Search when user explicitly says "搜一下 / 联网查 / websearch ...".
+        // Optional Zero-RTT pre-fetch for explicit Web Search ("搜一下 xxx") or URL Summary ("总结 https://...").
         val explicitSearchQuery = if (config.webSearchEnabled) {
             WikiDisclosureRouter.detectExplicitWebSearchQuery(cleanPrompt, quotedContent)
         } else {
@@ -677,6 +769,33 @@ class WeChatNotificationService : NotificationListenerService() {
         }
         val preSearchBlock = if (explicitSearchQuery != null) {
             performWebSearch(profile.displayName, explicitSearchQuery, config.searchApiKey)
+        } else {
+            null
+        }
+
+        val autoUrl = if (config.urlFetchEnabled && explicitSearchQuery == null) {
+            ToolProtocolParser.detectAutoUrlToFetch(cleanPrompt, quotedContent)
+        } else {
+            null
+        }
+        val preUrlBlock = if (autoUrl != null) {
+            performUrlFetch(profile.displayName, autoUrl)
+        } else {
+            null
+        }
+
+        val isScheduleIntent = ToolProtocolParser.looksLikeScheduleCreationRequest(cleanPrompt, quotedContent)
+        val toolHintBlock = if (isScheduleIntent) {
+            buildString {
+                append("<tool_hint>\n")
+                append("检测到群友正在请求创建定时提醒/定时任务。严禁口头假装“已设置”！\n")
+                append("请立即输出单行工具指令（无需附加其他解释文字）：\n")
+                append("• 每日任务：[SCHEDULE_DAILY:HH:mm|任务名|执行提示词]\n")
+                append("• 每周任务：[SCHEDULE_WEEKLY:1,2,3,4,5|HH:mm|任务名|执行提示词]\n")
+                append("• 单次提醒：[SCHEDULE_ONCE:YYYY-MM-DD HH:mm|提醒内容]\n")
+                append("若群友未明确城市等小细节，请结合本群背景或常用默认值直接补全参数并输出指令，系统会自动进入机主确认环节。\n")
+                append("</tool_hint>")
+            }
         } else {
             null
         }
@@ -691,12 +810,16 @@ class WeChatNotificationService : NotificationListenerService() {
             quotedContent = quotedContent,
             isQuoteReply = isQuoteReply,
             isBareMention = isBareMention,
-            preSearchBlock = preSearchBlock
+            preSearchBlock = preSearchBlock,
+            preUrlBlock = preUrlBlock,
+            toolHintBlock = toolHintBlock
         )
 
         val discloseLabel = buildList {
             if (preDocIds.isNotEmpty()) add("Wiki:${preDocIds.joinToString(",")}")
             if (explicitSearchQuery != null) add("预搜索")
+            if (autoUrl != null) add("预抓网页")
+            if (isScheduleIntent) add("定时工具提示")
         }.takeIf { it.isNotEmpty() }?.joinToString("+") ?: "仅L0"
         val budgetLabel =
             "${TokenEstimator.formatCompact(session.estimatedTokens)}/${TokenEstimator.formatCompact(sessionMaxTokens)}"
@@ -709,23 +832,23 @@ class WeChatNotificationService : NotificationListenerService() {
             systemPrompt = assembled.systemPrompt
         )
 
-        // Stage 1 LLM concurrency gate: different groups execute LLM calls in parallel up to 4 at once,
-        // and ALWAYS release the LLM permit BEFORE waiting in the global ReplyDispatchQueue!
+        // Stage 1 LLM concurrency gate: release permit BEFORE entering global ReplyDispatchQueue.
         val llmExchange = groupCoordinator.withLlmPermit {
-            executeLlmExchangeWithOptionalSecondHop(
+            executeLlmExchangeWithToolHop(
+                config = config,
                 profile = profile,
+                sender = sender,
                 effectiveConfig = effectiveConfig,
                 assembled = assembled,
                 preDocIds = preDocIds,
-                runtime = runtime,
-                allowWebSearchHop = config.webSearchEnabled && explicitSearchQuery == null,
-                searchApiKey = config.searchApiKey
+                runtime = runtime
             )
         } ?: return
 
-        val cleanedReply = WikiDisclosureRouter.stripAllProtocolDirectives(llmExchange.finalRawReply)
-            .ifBlank { "不好意思，刚才查资料走神了，能再说一下问题吗？" }
-        val replyText = sanitizeReplyLength(cleanedReply, profile.maxReplyChars)
+        val stripped = ToolProtocolParser.stripAllDirectives(llmExchange.finalRawReply)
+        val plainWeChatText = PlainTextFormatter.cleanForWeChat(stripped)
+            .ifBlank { "不好意思，刚才执行工具时未生成有效回复，请再试一次。" }
+        val replyText = sanitizeReplyLength(plainWeChatText, profile.maxReplyChars)
 
         val verbatimMessages = llmExchange.verbatimMessages.ifEmpty {
             listOf(
@@ -761,7 +884,6 @@ class WeChatNotificationService : NotificationListenerService() {
             maxRounds = sessionMaxRounds
         )
 
-        // Stage 2: Serialized global FIFO send queue (prevents multi-group UI / clipboard fights).
         val sentOk = sendViaDispatchQueue(profile.groupId, profile.displayName, replyChannel, replyText)
 
         if (sentOk && updatedProfile != null) {
@@ -794,19 +916,19 @@ class WeChatNotificationService : NotificationListenerService() {
 
     private data class LlmExchangeResult(
         val finalRawReply: String,
-        val finalUsage: com.wechatbot.local.llm.LlmUsage,
+        val finalUsage: LlmUsage,
         val disclosedThisTurn: Set<String>,
         val verbatimMessages: List<ChatMessage>
     )
 
-    private suspend fun executeLlmExchangeWithOptionalSecondHop(
+    private suspend fun executeLlmExchangeWithToolHop(
+        config: BotConfig,
         profile: GroupProfile,
+        sender: String,
         effectiveConfig: BotConfig,
-        assembled: com.wechatbot.local.memory.AssembledSessionTurn,
+        assembled: AssembledSessionTurn,
         preDocIds: List<String>,
-        runtime: WikiRuntimeContext,
-        allowWebSearchHop: Boolean,
-        searchApiKey: String
+        runtime: WikiRuntimeContext
     ): LlmExchangeResult? {
         val hop1Result = LlmApiClient.chatCompletionWithUsage(
             config = effectiveConfig,
@@ -825,96 +947,335 @@ class WeChatNotificationService : NotificationListenerService() {
         }
 
         val disclosedThisTurn = LinkedHashSet(preDocIds)
-        val verbatimMessages = ArrayList<ChatMessage>(4)
-        var finalRawReply = hop1Reply.content
-        var finalUsage = hop1Reply.usage
-
-        val fetchRequestedIds = WikiDisclosureRouter.parseFetchWikiDirective(hop1Reply.content)
-        val webSearchQuery = if (fetchRequestedIds.isEmpty() && allowWebSearchHop) {
-            WikiDisclosureRouter.parseWebSearchDirective(hop1Reply.content)
-        } else {
-            null
+        val directive = ToolProtocolParser.parseDirective(hop1Reply.content)
+        if (directive == null) {
+            if (ToolProtocolParser.hasUnparsedDirectiveSyntax(hop1Reply.content)) {
+                LogRepository.error(
+                    "检测到无法解析的工具标签 [${profile.displayName}]：${hop1Reply.content.take(160)}"
+                )
+            }
+            return LlmExchangeResult(
+                finalRawReply = hop1Reply.content,
+                finalUsage = hop1Reply.usage,
+                disclosedThisTurn = disclosedThisTurn,
+                verbatimMessages = emptyList()
+            )
         }
 
-        if (fetchRequestedIds.isNotEmpty()) {
-            val fetchedDocs = fetchRequestedIds.mapNotNull { WikiRepository.renderDoc(it, runtime) }
-            if (fetchedDocs.isNotEmpty()) {
-                val hop1Usage = hop1Reply.usage.formatLogSummary().ifEmpty { "无用量字段" }
-                LogRepository.info(
-                    "模型按需展开 Wiki [${profile.displayName}] -> [${fetchRequestedIds.joinToString(",")}]（Hop1: $hop1Usage）"
-                )
-                val hop2UserMsg = PromptAssembler.buildFetchWikiFollowUpMessage(fetchedDocs)
-                val hop2History = assembled.historyMessages +
-                    ChatMessage(role = "user", content = assembled.currentUserMessage) +
-                    ChatMessage(role = "assistant", content = hop1Reply.content)
+        val hop1Usage = hop1Reply.usage.formatLogSummary().ifEmpty { "无用量字段" }
+        val hop2UserMsg: String = when (directive) {
+            is ToolDirective.FetchWiki -> {
+                val fetchedDocs = directive.docIds.mapNotNull { WikiRepository.renderDoc(it, runtime) }
+                if (fetchedDocs.isEmpty()) {
+                    return LlmExchangeResult(hop1Reply.content, hop1Reply.usage, disclosedThisTurn, emptyList())
+                }
+                disclosedThisTurn.addAll(fetchedDocs.map { it.id })
+                LogRepository.info("模型展开 Wiki [${profile.displayName}] -> [${directive.docIds.joinToString(",")}]（Hop1: $hop1Usage）")
+                PromptAssembler.buildFetchWikiFollowUpMessage(fetchedDocs)
+            }
 
-                val hop2Result = LlmApiClient.chatCompletionWithUsage(
-                    config = effectiveConfig,
-                    history = hop2History,
-                    userPrompt = hop2UserMsg,
-                    onRetry = { attempt, maxAttempts, reason ->
-                        LogRepository.info(
-                            "二跳补查波动 [${profile.displayName}]（$reason），正在第 $attempt/$maxAttempts 次重试..."
-                        )
+            is ToolDirective.WebSearch -> {
+                if (!config.webSearchEnabled) {
+                    PromptAssembler.buildToolResultFollowUpMessage("web_search", "实时联网搜索当前已关闭。")
+                } else {
+                    LogRepository.info("模型触发联网搜索 [${profile.displayName}] -> \"${directive.query}\"（Hop1: $hop1Usage）")
+                    val block = performWebSearch(profile.displayName, directive.query, config.searchApiKey)
+                    PromptAssembler.buildWebSearchFollowUpMessage(block)
+                }
+            }
+
+            is ToolDirective.FetchUrl -> {
+                if (!config.urlFetchEnabled) {
+                    PromptAssembler.buildToolResultFollowUpMessage("fetch_url", "网页正文抓取当前已关闭。")
+                } else {
+                    LogRepository.info("模型触发网页抓取 [${profile.displayName}] -> ${directive.url}（Hop1: $hop1Usage）")
+                    val block = performUrlFetch(profile.displayName, directive.url)
+                    PromptAssembler.buildToolResultFollowUpMessage("fetch_url", block)
+                }
+            }
+
+            is ToolDirective.SendEmail -> {
+                LogRepository.info("模型触发发邮件 [${profile.displayName}] -> to=${directive.to.ifBlank { "(默认收件人)" }}, subject=${directive.subject.take(40)}")
+                val emailRes = EmailSender.sendEmail(
+                    config = config.emailConfig,
+                    to = directive.to,
+                    subject = directive.subject,
+                    bodyText = PlainTextFormatter.cleanForWeChat(directive.body)
+                )
+                val summary = emailRes.fold(
+                    onSuccess = {
+                        LogRepository.success("邮件工具执行成功 [${profile.displayName}]: $it")
+                        "邮件发送成功：$it"
+                    },
+                    onFailure = { err ->
+                        LogRepository.error("邮件工具执行失败 [${profile.displayName}]: ${err.message}")
+                        "邮件发送失败：${err.message ?: err.javaClass.simpleName}"
                     }
                 )
-
-                val hop2Reply = hop2Result.getOrElse { err ->
-                    LogRepository.error("二跳补查失败 [${profile.displayName}]: ${err.message ?: err.javaClass.simpleName}")
-                    return null
-                }
-
-                disclosedThisTurn.addAll(fetchedDocs.map { it.id })
-                finalRawReply = hop2Reply.content
-                finalUsage = hop2Reply.usage
-
-                verbatimMessages.add(ChatMessage(role = "user", content = assembled.currentUserMessage))
-                verbatimMessages.add(ChatMessage(role = "assistant", content = hop1Reply.content))
-                verbatimMessages.add(ChatMessage(role = "user", content = hop2UserMsg))
-                verbatimMessages.add(ChatMessage(role = "assistant", content = hop2Reply.content))
+                PromptAssembler.buildToolResultFollowUpMessage("send_email", summary)
             }
-        } else if (webSearchQuery != null) {
-            val hop1Usage = hop1Reply.usage.formatLogSummary().ifEmpty { "无用量字段" }
-            LogRepository.info(
-                "模型触发实时联网搜索 [${profile.displayName}] -> \"$webSearchQuery\"（Hop1: $hop1Usage）"
-            )
-            val searchBlock = performWebSearch(profile.displayName, webSearchQuery, searchApiKey)
-            val hop2UserMsg = PromptAssembler.buildWebSearchFollowUpMessage(searchBlock)
-            val hop2History = assembled.historyMessages +
-                ChatMessage(role = "user", content = assembled.currentUserMessage) +
-                ChatMessage(role = "assistant", content = hop1Reply.content)
 
-            val hop2Result = LlmApiClient.chatCompletionWithUsage(
-                config = effectiveConfig,
-                history = hop2History,
-                userPrompt = hop2UserMsg,
-                onRetry = { attempt, maxAttempts, reason ->
-                    LogRepository.info(
-                        "联网搜索综合阶段波动 [${profile.displayName}]（$reason），正在第 $attempt/$maxAttempts 次重试..."
+            is ToolDirective.TodoAdd -> {
+                val item = TodoAndToolsRepository.addTodo(
+                    groupId = profile.groupId,
+                    content = directive.content,
+                    creator = sender,
+                    dueText = directive.dueText
+                )
+                LogRepository.info("新增群待办 [${profile.displayName}] #${item.id}: ${item.content}")
+                PromptAssembler.buildToolResultFollowUpMessage(
+                    "todo_add",
+                    "已添加待办 #${item.id}：${item.content}" +
+                        if (item.dueText.isNotBlank()) "（截止：${item.dueText}）" else ""
+                )
+            }
+
+            is ToolDirective.TodoList -> {
+                val digest = TodoAndToolsRepository.formatTodoDigest(profile.groupId, profile.displayName)
+                LogRepository.info("查询群待办 [${profile.displayName}]")
+                PromptAssembler.buildToolResultFollowUpMessage("todo_list", digest)
+            }
+
+            is ToolDirective.TodoDone -> {
+                val completed = TodoAndToolsRepository.completeTodo(profile.groupId, directive.target)
+                val resultText = if (completed != null) {
+                    LogRepository.info("完成群待办 [${profile.displayName}] #${completed.id}: ${completed.content}")
+                    "已标记完成待办：${completed.content}"
+                } else {
+                    "未找到匹配的未完成待办：${directive.target}"
+                }
+                PromptAssembler.buildToolResultFollowUpMessage("todo_done", resultText)
+            }
+
+            is ToolDirective.ScheduleOnce -> {
+                val targetMs = TodoAndToolsRepository.parseOnceDateTime(directive.dateTimeText)
+                if (targetMs != null && targetMs > System.currentTimeMillis() - 60_000L) {
+                    val cal = java.util.Calendar.getInstance().apply { timeInMillis = targetMs }
+                    val needsOwnerConfirm = config.requireOwnerConfirmForScheduledJobs
+                    val saved = TodoAndToolsRepository.saveJob(
+                        ScheduledJob(
+                            name = "群提醒：${directive.reminderText.take(18)}",
+                            groupId = profile.groupId,
+                            groupName = profile.displayName,
+                            scheduleType = ScheduledJob.SCHEDULE_ONCE,
+                            hour = cal.get(java.util.Calendar.HOUR_OF_DAY),
+                            minute = cal.get(java.util.Calendar.MINUTE),
+                            nextRunAt = targetMs,
+                            actionType = ScheduledJob.ACTION_DIRECT_TEXT,
+                            payload = directive.reminderText,
+                            enabled = !needsOwnerConfirm,
+                            approvalStatus = if (needsOwnerConfirm) ScheduledJob.APPROVAL_PENDING else ScheduledJob.APPROVAL_APPROVED,
+                            requestedBy = sender
+                        )
+                    )
+                    if (needsOwnerConfirm) {
+                        LogRepository.info(
+                            "新建待确认单次提醒 [${profile.displayName}] #${saved.id}（发起人=${sender.ifBlank { "群友" }}，等待机主引用确认）"
+                        )
+                        val card = buildPendingJobConfirmationCard(saved, sender, config.ownerNames())
+                        return LlmExchangeResult(
+                            finalRawReply = card,
+                            finalUsage = hop1Reply.usage,
+                            disclosedThisTurn = disclosedThisTurn,
+                            verbatimMessages = listOf(
+                                ChatMessage(role = "user", content = assembled.currentUserMessage),
+                                ChatMessage(role = "assistant", content = card)
+                            )
+                        )
+                    }
+                    ScheduledJobScheduler.scheduleNextAlarm(applicationContext)
+                    val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+                    LogRepository.success("群内新建单次提醒 [${profile.displayName}] #${saved.id} -> ${fmt.format(Date(targetMs))}")
+                    PromptAssembler.buildToolResultFollowUpMessage(
+                        "schedule_once",
+                        "已成功创建单次定时提醒（编号 #${saved.id}），将于 ${fmt.format(Date(targetMs))} 主动推送到本群：${directive.reminderText}"
+                    )
+                } else {
+                    PromptAssembler.buildToolResultFollowUpMessage(
+                        "schedule_once",
+                        "定时时间格式无法解析或已过期：${directive.dateTimeText}，请确认使用未来的 YYYY-MM-DD HH:mm 时间。"
                     )
                 }
-            )
-
-            val hop2Reply = hop2Result.getOrElse { err ->
-                LogRepository.error("联网搜索综合生成失败 [${profile.displayName}]: ${err.message ?: err.javaClass.simpleName}")
-                return null
             }
 
-            finalRawReply = hop2Reply.content
-            finalUsage = hop2Reply.usage
+            is ToolDirective.ScheduleDaily -> {
+                val timeMatch = Regex("""^(\d{1,2}):(\d{2})$""").matchEntire(directive.timeText.trim())
+                val h = timeMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val m = timeMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+                if (h != null && m != null && h in 0..23 && m in 0..59) {
+                    val needsOwnerConfirm = config.requireOwnerConfirmForScheduledJobs
+                    val saved = TodoAndToolsRepository.saveJob(
+                        ScheduledJob(
+                            name = directive.name,
+                            groupId = profile.groupId,
+                            groupName = profile.displayName,
+                            scheduleType = ScheduledJob.SCHEDULE_DAILY,
+                            hour = h,
+                            minute = m,
+                            actionType = ScheduledJob.ACTION_LLM_PROMPT,
+                            payload = directive.prompt,
+                            enabled = !needsOwnerConfirm,
+                            approvalStatus = if (needsOwnerConfirm) ScheduledJob.APPROVAL_PENDING else ScheduledJob.APPROVAL_APPROVED,
+                            requestedBy = sender
+                        )
+                    )
+                    if (needsOwnerConfirm) {
+                        LogRepository.info(
+                            "新建待确认每日定时任务 [${profile.displayName}] #${saved.id} -> ${saved.formatScheduleLabel()}（发起人=${sender.ifBlank { "群友" }}，等待机主引用确认）"
+                        )
+                        val card = buildPendingJobConfirmationCard(saved, sender, config.ownerNames())
+                        return LlmExchangeResult(
+                            finalRawReply = card,
+                            finalUsage = hop1Reply.usage,
+                            disclosedThisTurn = disclosedThisTurn,
+                            verbatimMessages = listOf(
+                                ChatMessage(role = "user", content = assembled.currentUserMessage),
+                                ChatMessage(role = "assistant", content = card)
+                            )
+                        )
+                    }
+                    ScheduledJobScheduler.scheduleNextAlarm(applicationContext)
+                    LogRepository.success("群内新建每日定时任务 [${profile.displayName}] #${saved.id} -> ${saved.formatScheduleLabel()}")
+                    PromptAssembler.buildToolResultFollowUpMessage(
+                        "schedule_daily",
+                        "已创建每日定时任务「${saved.name}」（${saved.formatScheduleLabel()}），到点后将自动执行并推送到本群。"
+                    )
+                } else {
+                    PromptAssembler.buildToolResultFollowUpMessage(
+                        "schedule_daily",
+                        "每日定时时间格式无效：${directive.timeText}（应为 HH:mm）。"
+                    )
+                }
+            }
 
-            verbatimMessages.add(ChatMessage(role = "user", content = assembled.currentUserMessage))
-            verbatimMessages.add(ChatMessage(role = "assistant", content = hop1Reply.content))
-            verbatimMessages.add(ChatMessage(role = "user", content = hop2UserMsg))
-            verbatimMessages.add(ChatMessage(role = "assistant", content = hop2Reply.content))
+            is ToolDirective.ScheduleWeekly -> {
+                val timeMatch = Regex("""^(\d{1,2}):(\d{2})$""").matchEntire(directive.timeText.trim())
+                val h = timeMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val m = timeMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
+                if (h != null && m != null && h in 0..23 && m in 0..59) {
+                    val needsOwnerConfirm = config.requireOwnerConfirmForScheduledJobs
+                    val saved = TodoAndToolsRepository.saveJob(
+                        ScheduledJob(
+                            name = directive.name,
+                            groupId = profile.groupId,
+                            groupName = profile.displayName,
+                            scheduleType = ScheduledJob.SCHEDULE_WEEKLY,
+                            hour = h,
+                            minute = m,
+                            daysOfWeek = directive.daysOfWeek,
+                            actionType = ScheduledJob.ACTION_LLM_PROMPT,
+                            payload = directive.prompt,
+                            enabled = !needsOwnerConfirm,
+                            approvalStatus = if (needsOwnerConfirm) ScheduledJob.APPROVAL_PENDING else ScheduledJob.APPROVAL_APPROVED,
+                            requestedBy = sender
+                        )
+                    )
+                    if (needsOwnerConfirm) {
+                        LogRepository.info(
+                            "新建待确认每周定时任务 [${profile.displayName}] #${saved.id} -> ${saved.formatScheduleLabel()}（发起人=${sender.ifBlank { "群友" }}，等待机主引用确认）"
+                        )
+                        val card = buildPendingJobConfirmationCard(saved, sender, config.ownerNames())
+                        return LlmExchangeResult(
+                            finalRawReply = card,
+                            finalUsage = hop1Reply.usage,
+                            disclosedThisTurn = disclosedThisTurn,
+                            verbatimMessages = listOf(
+                                ChatMessage(role = "user", content = assembled.currentUserMessage),
+                                ChatMessage(role = "assistant", content = card)
+                            )
+                        )
+                    }
+                    ScheduledJobScheduler.scheduleNextAlarm(applicationContext)
+                    LogRepository.success("群内新建每周定时任务 [${profile.displayName}] #${saved.id} -> ${saved.formatScheduleLabel()}")
+                    PromptAssembler.buildToolResultFollowUpMessage(
+                        "schedule_weekly",
+                        "已创建每周定时任务「${saved.name}」（${saved.formatScheduleLabel()}），到点后将自动执行并推送到本群。"
+                    )
+                } else {
+                    PromptAssembler.buildToolResultFollowUpMessage(
+                        "schedule_weekly",
+                        "每周定时时间格式无效：${directive.timeText}（应为 HH:mm）。"
+                    )
+                }
+            }
+
+            is ToolDirective.CallWebhook -> {
+                val hook = TodoAndToolsRepository.findEnabledWebhookByName(directive.webhookName)
+                val resultText = if (hook == null) {
+                    "未找到名为「${directive.webhookName}」的已启用 Webhook（仅可调用机主在工具箱中预先配置的白名单 Webhook）。"
+                } else {
+                    LogRepository.info("模型触发 Webhook [${profile.displayName}] -> ${hook.name}")
+                    WebhookClient.invoke(hook, profile.displayName, directive.payload).fold(
+                        onSuccess = { res ->
+                            LogRepository.success("Webhook [${hook.name}] HTTP ${res.statusCode}")
+                            "Webhook「${hook.name}」调用成功（HTTP ${res.statusCode}）" +
+                                if (res.responsePreview.isNotBlank()) "，返回：${res.responsePreview}" else ""
+                        },
+                        onFailure = { err ->
+                            LogRepository.error("Webhook [${hook.name}] 失败: ${err.message}")
+                            "Webhook「${hook.name}」调用失败：${err.message ?: err.javaClass.simpleName}"
+                        }
+                    )
+                }
+                PromptAssembler.buildToolResultFollowUpMessage("call_webhook", resultText)
+            }
         }
 
+        val hop2History = assembled.historyMessages +
+            ChatMessage(role = "user", content = assembled.currentUserMessage) +
+            ChatMessage(role = "assistant", content = hop1Reply.content)
+
+        val hop2Result = LlmApiClient.chatCompletionWithUsage(
+            config = effectiveConfig,
+            history = hop2History,
+            userPrompt = hop2UserMsg,
+            onRetry = { attempt, maxAttempts, reason ->
+                LogRepository.info(
+                    "工具二跳综合波动 [${profile.displayName}]（$reason），正在第 $attempt/$maxAttempts 次重试..."
+                )
+            }
+        )
+
+        val hop2Reply = hop2Result.getOrElse { err ->
+            LogRepository.error("工具二跳综合失败 [${profile.displayName}]: ${err.message ?: err.javaClass.simpleName}")
+            return null
+        }
+
+        val verbatimMessages = listOf(
+            ChatMessage(role = "user", content = assembled.currentUserMessage),
+            ChatMessage(role = "assistant", content = hop1Reply.content),
+            ChatMessage(role = "user", content = hop2UserMsg),
+            ChatMessage(role = "assistant", content = hop2Reply.content)
+        )
+
         return LlmExchangeResult(
-            finalRawReply = finalRawReply,
-            finalUsage = finalUsage,
+            finalRawReply = hop2Reply.content,
+            finalUsage = hop2Reply.usage,
             disclosedThisTurn = disclosedThisTurn,
             verbatimMessages = verbatimMessages
         )
+    }
+
+    private fun buildPendingJobConfirmationCard(
+        job: ScheduledJob,
+        requester: String,
+        ownerNames: List<String>
+    ): String {
+        val requesterLabel = requester.trim().ifEmpty { "群成员" }
+        return buildString {
+            append("【待机主确认定时任务 #").append(job.id).append("】\n")
+            append("• 任务：").append(job.name).append('\n')
+            append("• 频率：").append(job.formatScheduleLabel()).append('\n')
+            append("• 内容：").append(job.payload).append('\n')
+            append("• 发起人：").append(requesterLabel).append("\n\n")
+            if (ownerNames.isNotEmpty()) {
+                append("当前任务尚未生效。请机主（")
+                    .append(ownerNames.joinToString("/"))
+                    .append("）引用本条消息回复「确认」正式挂起，或回复「取消」驳回。")
+            } else {
+                append("当前任务尚未生效（暂未配置机主昵称）。请机主在 App「配置 → 触发与联网」填写机主昵称后引用本条回复「确认」，或直接在「工具 → 定时任务」点击批准挂起。")
+            }
+        }
     }
 
     private suspend fun performWebSearch(
@@ -935,6 +1296,20 @@ class WeChatNotificationService : NotificationListenerService() {
                     "联网搜索未取回结果 [$groupName]（\"${query.take(40)}\"）: ${err.message ?: err.javaClass.simpleName}"
                 )
                 "<web_search_results query=\"${query.replace("\"", "'")}\" status=\"error\">当前联网检索暂时不可用（${err.message ?: "网络异常"}），请如实告知无法获取最新在线信息，勿编造事实。</web_search_results>"
+            }
+        )
+    }
+
+    private suspend fun performUrlFetch(groupName: String, url: String): String {
+        val result = UrlFetcher.fetch(url)
+        return result.fold(
+            onSuccess = { page ->
+                LogRepository.info("网页抓取完成 [$groupName] title=\"${page.title.take(36)}\", ${page.content.length}字")
+                page.formatForPrompt()
+            },
+            onFailure = { err ->
+                LogRepository.error("网页抓取失败 [$groupName] ($url): ${err.message ?: err.javaClass.simpleName}")
+                "<web_page_content url=\"${url.replace("\"", "'")}\" status=\"error\">网页抓取失败（${err.message ?: "无法读取"}），请如实说明未能读取原文，勿猜测内容。</web_page_content>"
             }
         )
     }
@@ -1109,7 +1484,6 @@ class WeChatNotificationService : NotificationListenerService() {
             enqueuedAtMs = System.currentTimeMillis(),
             humanDelayMs = delayMs,
             onBeforeDispatch = {
-                // Record bot echo right when actually leaving the queue so echo TTL aligns with send time.
                 MessageDeduplicator.recordBotReply(groupId, replyText)
             },
             dispatchAction = {
@@ -1123,14 +1497,16 @@ class WeChatNotificationService : NotificationListenerService() {
                     is ReplyChannel.AccessibilityFallback -> WeChatAccessibilityService.sendReplyViaUi(
                         groupName = groupName,
                         contentIntent = replyChannel.contentIntent,
-                        fallbackIntentProvider = { latestGroupContentIntents[groupId] },
+                        fallbackIntentProvider = {
+                            GlobalReplyCoordinator.getLatestContentIntent(groupId, groupName)
+                        },
                         replyText = replyText
                     )
                 }
             }
         )
 
-        val outcome = replyDispatchQueue.submitAndAwait(job)
+        val outcome = GlobalReplyCoordinator.dispatchQueue.submitAndAwait(job)
         val queueNote = if (outcome.queueDepthAtEnqueue > 0) {
             val sec = String.format(Locale.US, "%.1f", outcome.waitedInQueueMs / 1000.0)
             "，排队${sec}s"
@@ -1170,7 +1546,7 @@ class WeChatNotificationService : NotificationListenerService() {
 
     companion object {
         const val WECHAT_PACKAGE = "com.tencent.mm"
-        private const val APP_VERSION_NAME = "1.1.0"
+        private const val APP_VERSION_NAME = "1.2.0"
         private const val DELAY_MIN_MS = 2500L
         private const val DELAY_MAX_MS = 4501L
         private const val MAX_REPLY_CHARS = 1800

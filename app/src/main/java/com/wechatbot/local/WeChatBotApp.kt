@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import com.wechatbot.local.config.ConfigRepository
 import com.wechatbot.local.memory.MemoryProfileRepository
 import com.wechatbot.local.service.KeepAliveForegroundService
+import com.wechatbot.local.tools.ScheduledJobScheduler
+import com.wechatbot.local.tools.TodoAndToolsRepository
 import com.wechatbot.local.wiki.WikiRepository
 
 class WeChatBotApp : Application() {
@@ -15,7 +17,9 @@ class WeChatBotApp : Application() {
         createKeepAliveNotificationChannel()
         WikiRepository.init(this)
         MemoryProfileRepository.init(this)
+        TodoAndToolsRepository.init(this)
         MemoryProfileRepository.migrateLegacyWhitelistIfNeeded(ConfigRepository(this).load())
+        ScheduledJobScheduler.scheduleNextAlarm(this)
     }
 
     private fun createKeepAliveNotificationChannel() {

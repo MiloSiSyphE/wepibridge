@@ -77,6 +77,7 @@ class BotDatabaseHelper(context: Context) :
         )
 
         createSessionTables(db)
+        createAutomationToolTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -107,6 +108,23 @@ class BotDatabaseHelper(context: Context) :
                 TABLE_GROUP_SESSIONS,
                 "estimated_tokens",
                 "INTEGER NOT NULL DEFAULT 0"
+            )
+        }
+        if (oldVersion < 4) {
+            createAutomationToolTables(db)
+        }
+        if (oldVersion < 5) {
+            addColumnIfMissing(
+                db,
+                TABLE_SCHEDULED_JOBS,
+                "approval_status",
+                "TEXT NOT NULL DEFAULT 'APPROVED'"
+            )
+            addColumnIfMissing(
+                db,
+                TABLE_SCHEDULED_JOBS,
+                "requested_by",
+                "TEXT NOT NULL DEFAULT ''"
             )
         }
     }
@@ -153,6 +171,70 @@ class BotDatabaseHelper(context: Context) :
         )
     }
 
+    private fun createAutomationToolTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_SCHEDULED_JOBS (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                group_name TEXT NOT NULL,
+                schedule_type TEXT NOT NULL,
+                hour INTEGER NOT NULL DEFAULT 8,
+                minute INTEGER NOT NULL DEFAULT 30,
+                days_of_week TEXT NOT NULL DEFAULT '',
+                next_run_at INTEGER NOT NULL,
+                action_type TEXT NOT NULL DEFAULT 'LLM_PROMPT',
+                payload TEXT NOT NULL,
+                also_send_email_to TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                approval_status TEXT NOT NULL DEFAULT 'APPROVED',
+                requested_by TEXT NOT NULL DEFAULT '',
+                last_run_at INTEGER NOT NULL DEFAULT 0,
+                last_result TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_enabled_next ON $TABLE_SCHEDULED_JOBS(enabled, next_run_at ASC)"
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_GROUP_TODOS (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                creator TEXT NOT NULL DEFAULT '',
+                due_text TEXT NOT NULL DEFAULT '',
+                done INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                completed_at INTEGER NOT NULL DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_todos_group_done ON $TABLE_GROUP_TODOS(group_id, done, id ASC)"
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_WEBHOOK_CONFIGS (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL,
+                method TEXT NOT NULL DEFAULT 'POST',
+                auth_header_name TEXT NOT NULL DEFAULT '',
+                auth_header_value TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
+
     private fun addColumnIfMissing(
         db: SQLiteDatabase,
         table: String,
@@ -176,12 +258,15 @@ class BotDatabaseHelper(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "wechatbot_memory.db"
-        private const val DATABASE_VERSION = 3
+        private const val DATABASE_VERSION = 5
 
         const val TABLE_GROUP_PROFILES = "group_profiles"
         const val TABLE_AMBIENT_MESSAGES = "ambient_messages"
         const val TABLE_CHAT_TURNS = "chat_turns"
         const val TABLE_GROUP_SESSIONS = "group_sessions"
         const val TABLE_SESSION_MESSAGES = "session_messages"
+        const val TABLE_SCHEDULED_JOBS = "scheduled_jobs"
+        const val TABLE_GROUP_TODOS = "group_todos"
+        const val TABLE_WEBHOOK_CONFIGS = "webhook_configs"
     }
 }

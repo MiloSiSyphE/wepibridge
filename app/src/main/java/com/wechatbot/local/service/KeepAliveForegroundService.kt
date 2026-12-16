@@ -18,6 +18,8 @@ import androidx.core.content.ContextCompat
 import com.wechatbot.local.R
 import com.wechatbot.local.config.ConfigRepository
 import com.wechatbot.local.log.LogRepository
+import com.wechatbot.local.tools.ScheduledJobRunner
+import com.wechatbot.local.tools.ScheduledJobScheduler
 import com.wechatbot.local.ui.MainActivity
 import com.wechatbot.local.wechat.WeChatAccessibilityService
 import com.wechatbot.local.wechat.WeChatNotificationService
@@ -98,10 +100,17 @@ class KeepAliveForegroundService : Service() {
 
         if (watchdogJob?.isActive != true) {
             watchdogJob = serviceScope.launch {
+                var ticks = 0
+                ScheduledJobScheduler.scheduleNextAlarm(applicationContext)
                 while (isActive) {
-                    delay(WATCHDOG_INTERVAL_MS)
-                    tryHealNotificationListener()
-                    refreshForegroundNotification()
+                    delay(SCHEDULER_TICK_MS)
+                    ticks++
+                    ScheduledJobRunner.runDueJobs(applicationContext)
+                    WeChatAccessibilityService.maybeEnterStandbyOnIdle()
+                    if (ticks % 5 == 0) {
+                        tryHealNotificationListener()
+                        refreshForegroundNotification()
+                    }
                 }
             }
         }
@@ -183,7 +192,7 @@ class KeepAliveForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "wechatbot_keep_alive"
         private const val NOTIFICATION_ID = 1001
-        private const val WATCHDOG_INTERVAL_MS = 5 * 60 * 1000L
+        private const val SCHEDULER_TICK_MS = 60 * 1000L
         private const val ACTION_START = "com.wechatbot.local.action.START_KEEP_ALIVE"
         private const val ACTION_STOP = "com.wechatbot.local.action.STOP_KEEP_ALIVE"
 

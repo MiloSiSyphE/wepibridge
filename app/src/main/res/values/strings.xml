@@ -122,4 +122,99 @@
     <string name="dialog_clear_all_title">确认清空全部记忆？</string>
     <string name="dialog_clear_all_msg">将清空「%1$s」的旁听背景、短期对话和长期记忆卡片。</string>
     <string name="btn_confirm">确认</string>
+    <string name="btn_delete">删除</string>
+
+    <!-- Tools Hub -->
+    <string name="section_tools_hub_title">单机工具箱与定时任务</string>
+    <string name="tools_summary_format">启用定时任务 %1$d 个 · 邮件：%2$s · Webhook %3$d 个 · 网页抓取/群待办：开</string>
+    <string name="btn_open_tools_hub">管理定时任务、邮件与 Webhook</string>
+    <string name="title_tools_hub">单机工具箱与定时任务</string>
+
+    <string name="section_scheduled_jobs">定时任务与主动推群</string>
+    <string name="subtitle_scheduled_jobs">纯单机运行，支持每日/每周调研播报、群待办汇总与群内一句话定时提醒，到点自动唤醒并通过发送队列推送。</string>
+    <string name="btn_add_job">+ 新增定时任务</string>
+    <string name="btn_run_job_now">立即试跑</string>
+    <string name="empty_jobs_hint">暂无定时任务。可点击右上角新增，或在微信群里直接 @ 助手说「明早9点提醒大家开会」。</string>
+    <string name="dialog_add_job_title">新增定时任务</string>
+    <string name="toast_job_saved">定时任务已保存并刷新调度</string>
+    <string name="toast_job_deleted">已删除定时任务</string>
+    <string name="toast_invalid_time_format">时间格式无效，请使用 HH:mm（如 08:30）</string>
+    <string name="toast_empty_job_payload">任务提示词或提醒正文不能为空</string>
+
+    <string name="section_email_tool">发邮件工具（SMTP / Resend）</string>
+    <string name="switch_email_enabled">开启发邮件工具</string>
+    <string name="switch_email_use_resend">使用 Resend HTTPS API（关闭=标准 SMTP）</string>
+    <string name="hint_smtp_host">SMTP 服务器（如 smtp.qq.com / smtp.gmail.com）</string>
+    <string name="hint_smtp_port">端口（SSL 465 / TLS 587）</string>
+    <string name="switch_smtp_ssl">SSL 隐式加密（465开启，587 STARTTLS关闭）</string>
+    <string name="hint_email_username">SMTP 登录账号（发件邮箱）</string>
+    <string name="hint_email_secret">SMTP 授权码 / Resend API Key</string>
+    <string name="hint_email_from">发件人邮箱（留空默认同登录账号）</string>
+    <string name="hint_email_default_to">默认收件邮箱（可选）</string>
+    <string name="btn_save_email">保存邮件配置</string>
+    <string name="btn_test_email">发送测试邮件</string>
+    <string name="btn_testing_email">发送中…</string>
+    <string name="toast_email_saved">邮件配置已保存到本地</string>
+    <string name="toast_email_missing_recipient">请先填写默认收件邮箱或发件邮箱</string>
+
+    <string name="section_webhooks">白名单自定义 Webhook</string>
+    <string name="subtitle_webhooks">仅允许模型或定时任务调用此处预先配置的 HTTPS Webhook（如飞书/Notion/智能家居/个人接口）。</string>
+    <string name="btn_add_webhook">+ 新增 Webhook</string>
+    <string name="empty_webhooks_hint">暂无已配置的 Webhook。</string>
+    <string name="dialog_add_webhook_title">新增命名 Webhook</string>
+    <string name="toast_webhook_saved">Webhook 已保存</string>
+    <string name="toast_webhook_deleted">已删除 Webhook</string>
+    <string name="toast_invalid_webhook">请填写英文名称并以 https:// 开头的 URL</string>
+
+    <!-- Progressive Tab Navigation -->
+    <string name="tab_overview">总览</string>
+    <string name="tab_groups">群聊</string>
+    <string name="tab_tools">工具</string>
+    <string name="tab_config">配置</string>
+    <string name="tab_logs">日志</string>
+    <string name="switch_bot_short">总开关</string>
+    <string name="section_runtime_overview">运行概况</string>
+    <string name="btn_perm_actions_show">展开权限操作 ▾</string>
+    <string name="btn_perm_actions_hide">收起权限操作 ▴</string>
+    <string name="subtab_schedules">定时任务</string>
+    <string name="subtab_email">发邮件</string>
+    <string name="subtab_webhooks">Webhook</string>
+    <string name="subtab_model_api">模型接口</string>
+    <string name="subtab_trigger_search">触发与联网</string>
+    <string name="subtab_persona">默认人设</string>
+    <string name="subtab_standby">防烧屏待机</string>
+
+    <!-- Owner Confirmation Gate -->
+    <string name="section_owner_gate_title">机主审批门控（Owner）</string>
+    <string name="switch_require_owner_confirm_jobs">群内 @ 创建定时任务需机主引用确认后挂起</string>
+    <string name="hint_owner_names">机主微信昵称（多个群别名用逗号分隔）</string>
+    <string name="btn_approve_job">批准挂起</string>
+    <string name="toast_job_approved">定时任务已批准并正式挂起</string>
+
+    <!-- OLED Anti-Burn-In Standby Desk Mode -->
+    <string name="section_standby_title">OLED 防烧屏待机台</string>
+    <string name="subtitle_standby_card">纯黑像素全屏隐藏状态栏，微光粒子 + 24h 实时新闻轮播并定时空间位移；无操作到期或微信回复后自动进入。</string>
+    <string name="btn_enter_standby">立即进入防烧屏待机</string>
+    <string name="hint_standby_idle_minutes">无操作自动进入待机（分钟，默认 5，填 0 关闭）</string>
+    <string name="label_standby_mode">默认显示模式</string>
+    <string name="standby_mode_news_full">粒子背景 + 24h 新闻轮播（推荐）</string>
+    <string name="standby_mode_clock_full">纯黑粒子 + 漂移时钟与状态</string>
+    <string name="standby_mode_ultradim_full">极暗护屏（约 5 nits 超低亮度微粒）</string>
+    <string name="label_standby_channels">24 小时新闻频道</string>
+    <string name="standby_channel_ai_tech">AI 与科技前沿</string>
+    <string name="standby_channel_finance">财经与市场要闻</string>
+    <string name="standby_channel_world">全球综合热点</string>
+    <string name="hint_standby_custom_keywords">自定义新闻关键词（可选，逗号分隔）</string>
+    <string name="hint_standby_slide_sec">轮播秒数（8～60）</string>
+    <string name="hint_standby_brightness">独立亮度 %（3～45）</string>
+    <string name="switch_standby_auto_return">微信自动回复完后自动切回待机台</string>
+    <string name="switch_standby_night_dim">深夜（00:00–07:00）自动切极暗护屏</string>
+    <string name="standby_mode_news_short">粒子 + 新闻</string>
+    <string name="standby_mode_clock_short">粒子时钟</string>
+    <string name="standby_mode_ultradim_short">极暗护屏</string>
+    <string name="standby_hud_next">下一条</string>
+    <string name="standby_hud_refresh">刷新</string>
+    <string name="standby_hud_exit">退出</string>
+    <string name="standby_news_loading">正在拉取 AI 科技与财经市场 24 小时实时要闻…</string>
+    <string name="standby_news_retry_hint">暂时无法获取实时新闻源，粒子防烧屏模式持续运行中</string>
 </resources>

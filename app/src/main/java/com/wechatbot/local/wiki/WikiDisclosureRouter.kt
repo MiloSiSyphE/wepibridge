@@ -34,6 +34,11 @@ object WikiDisclosureRouter {
         "有哪些功能", "有什么功能", "玩法", "怎么清除", "怎么忘记", "怎么记住", "新开会话"
     )
 
+    private val toolsCues = listOf(
+        "定时任务", "定时", "提醒", "每天", "每日", "每周", "明早", "闹钟", "早报", "日报",
+        "发邮件", "邮箱", "smtp", "webhook", "待办", "todo", "抓网页", "总结链接", "工具能力", "哪些工具"
+    )
+
     private val privacyCues = listOf(
         "隐私", "安全吗", "会偷看", "会窃取", "能看图", "看图片", "听语音", "看视频",
         "能联网", "联网搜索", "密钥", "其他群", "别的群", "局限", "不能干嘛", "做不到"
@@ -83,6 +88,9 @@ object WikiDisclosureRouter {
         }
         if (WikiRepository.DOC_COMMANDS !in alreadyDisclosed && matchesAny(lower, commandCues)) {
             candidates.add(WikiRepository.DOC_COMMANDS)
+        }
+        if (WikiRepository.DOC_TOOLS !in alreadyDisclosed && matchesAny(lower, toolsCues)) {
+            candidates.add(WikiRepository.DOC_TOOLS)
         }
         if (WikiRepository.DOC_PRIVACY_LIMITS !in alreadyDisclosed && matchesAny(lower, privacyCues)) {
             candidates.add(WikiRepository.DOC_PRIVACY_LIMITS)

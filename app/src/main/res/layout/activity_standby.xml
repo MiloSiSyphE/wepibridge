@@ -1,0 +1,277 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/standbyRoot"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    android:keepScreenOn="true">
+
+    <!-- Layer 1: Pure-black OLED ambient particle field -->
+    <com.wechatbot.local.standby.OledParticleView
+        android:id="@+id/particleView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Layer 2: Roaming borderless OLED content block (continuously pixel-shifted) -->
+    <LinearLayout
+        android:id="@+id/standbyContentGroup"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:orientation="vertical"
+        android:paddingHorizontal="28dp"
+        android:paddingVertical="18dp">
+
+        <!-- News + Particles mode pane -->
+        <LinearLayout
+            android:id="@+id/paneNewsMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvNewsChannelBadge"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:ellipsize="end"
+                    android:letterSpacing="0.06"
+                    android:maxLines="1"
+                    android:textColor="#4C9C93"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    tools:text="● AI · 科技" />
+
+                <TextView
+                    android:id="@+id/tvNewsClock"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="sans-serif-light"
+                    android:letterSpacing="0.04"
+                    android:textColor="#7D8C9A"
+                    android:textSize="15sp"
+                    tools:text="22:55" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvNewsHeadline"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:ellipsize="end"
+                android:fontFamily="sans-serif-medium"
+                android:lineSpacingExtra="6dp"
+                android:maxLines="3"
+                android:textColor="#B4BEC8"
+                android:textSize="22sp"
+                tools:text="正在拉取 AI 科技与财经市场 24 小时实时要闻…" />
+
+            <TextView
+                android:id="@+id/tvNewsSnippet"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:ellipsize="end"
+                android:lineSpacingExtra="4dp"
+                android:maxLines="2"
+                android:textColor="#6B7987"
+                android:textSize="13.5sp"
+                android:visibility="gone"
+                tools:text="简明摘要内容"
+                tools:visibility="visible" />
+
+            <TextView
+                android:id="@+id/tvNewsMeta"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textColor="#505E6C"
+                android:textSize="12sp"
+                tools:text="实时资讯 · 12-16 22:40   ·   1 / 20" />
+        </LinearLayout>
+
+        <!-- Minimalist Clock / Ultra-Dim mode pane -->
+        <LinearLayout
+            android:id="@+id/paneClockMode"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvBigClock"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:fontFamily="sans-serif-thin"
+                android:includeFontPadding="false"
+                android:letterSpacing="0.03"
+                android:textColor="#9AA7B4"
+                android:textSize="58sp"
+                tools:text="22:55" />
+
+            <TextView
+                android:id="@+id/tvBigDate"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:letterSpacing="0.06"
+                android:textColor="#5D6B78"
+                android:textSize="14sp"
+                tools:text="12月16日 周三" />
+        </LinearLayout>
+
+        <!-- Subtle Bot live status line (moves together with content, zero static pixels) -->
+        <TextView
+            android:id="@+id/tvStandbyBotStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="#465461"
+            android:textSize="11.5sp"
+            tools:text="● 微信监听在线 · 已回复 3 条 · 单击切换 / 双击退出" />
+    </LinearLayout>
+
+    <!-- Layer 3: Transient single-tap control HUD (auto-hides after 4.5s, GONE at rest) -->
+    <LinearLayout
+        android:id="@+id/standbyHudOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginHorizontal="18dp"
+        android:layout_marginBottom="28dp"
+        android:background="@drawable/bg_standby_hud"
+        android:orientation="vertical"
+        android:padding="12dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnHudModeNews"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="@string/standby_mode_news_short"
+                android:textColor="#C2CFD9"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/btnHudModeClock"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="@string/standby_mode_clock_short"
+                android:textColor="#7D8C9A"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/btnHudModeUltraDim"
+                android:layout_width="0dp"
+                android:layout_height="36dp"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:text="@string/standby_mode_ultradim_short"
+                android:textColor="#7D8C9A"
+                android:textSize="13sp" />
+        </LinearLayout>
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginVertical="8dp"
+            android:background="#264B5D6E" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btnHudNextNews"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="@string/standby_hud_next"
+                android:textColor="#9AA9B7"
+                android:textSize="12.5sp" />
+
+            <TextView
+                android:id="@+id/btnHudRefreshNews"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:gravity="center"
+                android:paddingHorizontal="10dp"
+                android:text="@string/standby_hud_refresh"
+                android:textColor="#9AA9B7"
+                android:textSize="12.5sp" />
+
+            <TextView
+                android:id="@+id/btnHudDimDown"
+                android:layout_width="34dp"
+                android:layout_height="36dp"
+                android:gravity="center"
+                android:text="−"
+                android:textColor="#9AA9B7"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvHudBrightness"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:gravity="center"
+                android:paddingHorizontal="4dp"
+                android:textColor="#7D8C9A"
+                android:textSize="12sp"
+                tools:text="10%" />
+
+            <TextView
+                android:id="@+id/btnHudDimUp"
+                android:layout_width="34dp"
+                android:layout_height="36dp"
+                android:gravity="center"
+                android:text="+"
+                android:textColor="#9AA9B7"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+
+            <TextView
+                android:id="@+id/btnHudExit"
+                android:layout_width="wrap_content"
+                android:layout_height="36dp"
+                android:gravity="center"
+                android:paddingHorizontal="12dp"
+                android:text="@string/standby_hud_exit"
+                android:textColor="#D07A7A"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

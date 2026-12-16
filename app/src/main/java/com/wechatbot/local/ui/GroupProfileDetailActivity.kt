@@ -17,6 +17,7 @@ import com.wechatbot.local.memory.MemoryProfileRepository
 import com.wechatbot.local.memory.MemorySummarizer
 import com.wechatbot.local.memory.TokenEstimator
 import com.wechatbot.local.profile.GroupProfile
+import com.wechatbot.local.standby.StandbySessionController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -48,6 +49,11 @@ class GroupProfileDetailActivity : AppCompatActivity() {
         populateForm(profile)
         refreshStats(profile.groupId)
         setupClickListeners()
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        StandbySessionController.recordUserActivity()
     }
 
     private fun setupWindowInsets() {

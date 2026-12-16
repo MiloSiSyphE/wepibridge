@@ -25,9 +25,10 @@
 - **独立 Profile 覆盖**：每个群可独立配置开关、触发词、独立模型（支持 `/v1/models` 拉取选择）、独立人设 `System Prompt`、单条回复字数建议上限、L1/L2/L3 策略与单 Session Token 上限。
 - 支持「自动发现新群（可切换白名单模式）」与手动「+ 添加群」，旧版白名单群升级时自动迁移。
 
-### 4. 本地 LLM Wiki 自我认知、渐进式披露 & 端侧实时 Web Search
+### 4. 本地 LLM Wiki 自我认知、渐进式披露、端侧实时 Web Search 与微信纯文本清洗
 - **默认定位**：内置「专业问答与调研助手」默认对话底色（先结论后依据、客观严谨、适合微信群阅读）。
-- **模块化本地 LLM Wiki（`assets/wiki/*.md`）**：涵盖自我身份与运行时生效模型名、架构规格、三层记忆与 Session 机制、群内指令、隐私边界。
+- **微信纯文本输出规范**：默认提示词与发送前管线内置 `PlainTextFormatter`，自动清除模型偶发残留的 `###`、`**加粗**`、`` `代码` ``、`[文字](链接)` 与竖线表格，输出干净的微信纯文本。
+- **模块化本地 LLM Wiki（`assets/wiki/*.md`）**：涵盖自我身份与运行时生效模型名、架构规格、三层记忆与 Session 机制、群内指令、单机工具说明与隐私边界。
 - **全链路渐进式披露（混合模式）**：
   - L0 冻结前缀仅保留极简目录索引与 L3 一行关键词摘要；
   - 命中明确意图时零延迟在尾注展开对应文档/L3，复杂场景模型可主动发出 `[FETCH_WIKI:id]` 严格 Append-Only 二跳补查，且同一 Session 内去重不重复注入。
@@ -35,7 +36,23 @@
   - 内置免 Key 并行多源引擎（Bing Web RSS + Google News RSS + Wikipedia API），亦可在设置中选填 Tavily API Key 增强深度检索；
   - 支持模型按需自主触发 `[WEB_SEARCH:关键词]` 二跳调研，以及群友显式发送 `@触发词 搜一下 xxx` / `联网查 xxx` 零额外轮次预搜索。
 
-### 5. 「被引用再 @」与群内指令
+### 5. 纯单机内置工具引擎与机主审批门控（v1.2.0）
+- **定时任务与主动推群（SQLite v5 + `AlarmManager` + 前台看门狗双保险）**：
+  - 支持 **每日（DAILY）/ 每周（WEEKLY）/ 单次（ONCE）** 调度，支持 **AI 调研生成（自带联网搜索）/ 纯文本提醒 / 群待办播报** 三种动作，并支持同步抄送邮箱。
+  - 与被动回复共用 `GlobalReplyCoordinator` 全局单消费者队列，定时主动推群与实时 `@` 绝不冲突。
+  - **机主引用确认门控（Owner Gate）**：群内通过 `@` 触发创建定时任务时，先以「待机主确认」草稿落库（不提前触发），需机主（在「配置 → 触发与联网」配置微信昵称）引用确认卡片回复「确认」后正式挂起生效，回复「取消」驳回，拦截非机主越权确认；亦可在 App「工具 → 定时任务」一键批准挂起。
+- **原生发邮件工具**：基于系统原生 `SSLSocketFactory` 实现完整 UTF-8 Base64 MIME 发信（适配 QQ 邮箱 / 163 / Gmail / 企业邮箱 SMTP SSL 465 & STARTTLS 587），同时支持 Resend HTTPS API，内置一键发测试邮件。
+- **网页正文抓取总结（`[FETCH_URL]`）**：群友分享明文链接要求总结/解读时，端侧安全抓取并清洗 HTML 正文（内置私网/回环地址拦截防 SSRF）。
+- **群待办清单 + 白名单命名 Webhook**：按群持久化待办（增/查/完成/定时播报）；仅允许调用机主预先白名单配置的 `https://` 命名 Webhook。
+
+### 6. 渐进式 5-Tab 界面与 OLED 防烧屏待机台（v1.2.0）
+- **5 个底部 Tab + 二级子 Tab**：彻底告别单页瀑布流，按 **总览 / 群聊 / 工具（定时任务｜发邮件｜Webhook）/ 配置（模型接口｜触发与联网｜默认人设｜防烧屏待机）/ 日志** 渐进式展开，4 项核心权限就绪后首页引导自动折叠，适配折叠屏展开/折叠与键盘避让。
+- **OLED 防烧屏待机台（Standby Desk Mode）**：
+  - **真纯黑全屏护屏**：`#000000` 全屏隐藏状态栏与导航栏，低帧率（27 fps）微光粒子漂移 + 9 区域空间位移（Pixel Shift）+ 每 10 轮穿插 4 秒纯黑像素休息。
+  - **三种模式随时切换**：默认 **粒子背景 + 24 小时实时新闻轮播**（内置免 Key 多源聚合 AI·科技与财经·市场，可选全球热点与自定义关键词），可单击切换 **粒子时钟** 或 **极暗护屏**；针对 HDR OLED 屏做感知伽马亮度校准（默认约 15 nits，深夜 `00:00–07:00` 自动切约 5 nits 极暗护屏）。
+  - **自动进入与微信闭环联动**：支持无操作满 N 分钟（默认 5 分钟，可自定义，填 0 关闭）自动进入待机；微信来消息时自动切去回复，发送退出微信后自动切回待机台；单击呼出 4.5 秒自动隐藏控制条，双击随时退出。
+
+### 7. 「被引用再 @」与群内指令
 - 优先解析 `EXTRA_BIG_TEXT`，支持微信常见引用块（`「原作者：原内容」` + `------` / `- - - -` / 换行 / `[引用消息]`），**只在回复正文检测触发词**，引用含 `@触发词` 的旧消息但未再次 `@` 不会误触发。
 - 支持引用消息后只打 `@触发词`（结合引用原文或 L1/L2 上下文直接回应）以及引用后发 `@触发词 记住`。
 - 群内快捷指令（携带当前群触发词）：
@@ -46,7 +63,7 @@
   - `@触发词 清除记忆`：清空本群近期对话与旁听并重置会话（保留 L3）
   - `@触发词 遗忘全部`：彻底清空本群全部三层记忆
 
-### 6. 三阶段多群并发防冲突调度与 24/7 保活
+### 8. 三阶段多群并发防冲突调度与 24/7 保活
 - **Stage 0（非阻塞有序接收）**：`onNotificationPosted` 快速提取快照投递到 `Dispatchers.IO` 有序队列，绝不阻塞主线程/Binder。
 - **Stage 1（分群 Actor 并行调模型）**：不同群并发调用大模型（全局 `Semaphore(4)` 限流防 API 429），同一群严格 FIFO 串行保护 Session 顺序，单群限队列防刷屏。
 - **Stage 2（全局单消费者发送队列）**：所有群共用唯一 FIFO 发送队列，同一时刻仅操作一次微信界面/剪贴板；排队等待自动抵扣拟人化延迟（2.5～4.5 秒），无障碍发送后校验真正退回桌面并执行 1.8～2.6 秒多群切换冷却，单条 45 秒硬超时防队列死锁，且始终取排队期间最新 `PendingIntent`。
@@ -69,7 +86,7 @@
     └── src/
         ├── main/
         │   ├── AndroidManifest.xml
-        │   ├── assets/wiki/ (identity.md, architecture.md, memory_system.md, commands.md, privacy_limits.md)
+        │   ├── assets/wiki/ (identity.md, architecture.md, memory_system.md, commands.md, tools.md, privacy_limits.md)
         │   ├── java/com/wechatbot/local/
         │   │   ├── WeChatBotApp.kt
         │   │   ├── config/ (BotConfig.kt, ConfigRepository.kt)
@@ -79,18 +96,23 @@
         │   │   ├── profile/ (GroupProfile.kt)
         │   │   ├── search/ (WebSearchClient.kt)
         │   │   ├── service/ (KeepAliveForegroundService.kt, BootReceiver.kt)
+        │   │   ├── standby/ (OledParticleView.kt, StandbyActivity.kt, StandbyNewsRepository.kt, StandbyPolicy.kt, StandbySessionController.kt)
         │   │   ├── storage/ (BotDatabaseHelper.kt)
-        │   │   ├── ui/ (MainActivity.kt, LogAdapter.kt, GroupProfilesActivity.kt, GroupProfilesAdapter.kt, GroupProfileDetailActivity.kt)
-        │   │   ├── wechat/ (WeChatMessageParser.kt, MessageDeduplicator.kt, RemoteInputSender.kt, GroupTaskCoordinator.kt, ReplyDispatchQueue.kt, WeChatNotificationService.kt, WeChatAccessibilityHelper.kt, WeChatAccessibilityService.kt)
+        │   │   ├── tools/ (EmailSender.kt, OwnerApprovalParser.kt, PlainTextFormatter.kt, ScheduledJobReceiver.kt, ScheduledJobRunner.kt, ScheduledJobScheduler.kt, TodoAndToolsRepository.kt, ToolModels.kt, ToolProtocolParser.kt, UrlFetcher.kt, WebhookClient.kt)
+        │   │   ├── ui/ (MainActivity.kt, LogAdapter.kt, GroupProfilesActivity.kt, GroupProfilesAdapter.kt, GroupProfileDetailActivity.kt, ToolsHubActivity.kt)
+        │   │   ├── wechat/ (GlobalReplyCoordinator.kt, WeChatMessageParser.kt, MessageDeduplicator.kt, RemoteInputSender.kt, GroupTaskCoordinator.kt, ReplyDispatchQueue.kt, WeChatNotificationService.kt, WeChatAccessibilityHelper.kt, WeChatAccessibilityService.kt)
         │   │   └── wiki/ (WikiModels.kt, WikiRepository.kt, WikiDisclosureRouter.kt)
-        │   └── res/ (layout, values, values-night, xml, drawable, mipmap-anydpi-v26)
+        │   └── res/ (layout, menu, values, values-night, xml, drawable, mipmap-anydpi-v26)
         └── test/java/com/wechatbot/local/
             ├── ConversationMemoryStoreTest.kt
             ├── LlmApiClientTest.kt
             ├── MessageDeduplicatorTest.kt
             ├── MultiGroupConcurrencyTest.kt
+            ├── OwnerApprovalAndToolsFixTest.kt
             ├── PromptAssemblerTest.kt
             ├── SessionLifecycleTest.kt
+            ├── StandaloneToolsTest.kt
+            ├── StandbyDeskTest.kt
             ├── WeChatAccessibilityHelperTest.kt
             ├── WeChatMessageParserTest.kt
             ├── WebSearchAndPersonaTest.kt
@@ -106,7 +128,7 @@
 前往本仓库的 **Releases** 页面下载最新 `wechatbot-v*.apk`，通过 USB `adb` 安装（推荐使用 `adb install`，可避免 Android 13+ 侧载“受限设置”拦截）：
 
 ```bash
-adb install -r wechatbot-v1.1.0-debug.apk
+adb install -r wechatbot-v1.2.0-debug.apk
 ```
 
 ### 方式二：本地源码构建（macOS / Linux）
@@ -126,7 +148,7 @@ mkdir -p "$ANDROID_HOME"
 yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses
 sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-# 运行全部单元测试（44 个用例）并编译 Debug APK
+# 运行全部单元测试（61 个用例）并编译 Debug APK
 ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
 # 安装到已连接的 Android 设备
@@ -155,9 +177,12 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 6. **微信端通知设置（关键）**：
    - 微信 -> 我 -> 设置 -> 新消息通知 -> 开启 **接收新消息通知** 与 **通知显示消息详情**。
    - 目标群聊关闭 **消息免打扰**，挂机时请退出目标群聊界面（停在微信首页或桌面）。
-7. **配置模型与群 Profile**：
-   - 在 App 首页填入自己的 **API Base URL**、**API Key**（可一键 **拉取模型**）、可选 **长期记忆提炼模型**、**实时联网搜索开关 / 可选 Tavily Key** 与 **全局触发关键词**，点击 **保存全局配置**。
-   - 进入 **管理群 Profile 与记忆**，按需启停目标群或为单群配置独立模型、人设与 Session Token 预算。
+7. **配置模型、机主昵称、工具与待机台**：
+   - 在 **配置 → 模型接口** 填入自己的 **API Base URL**、**API Key**（可一键 **拉取模型**）与可选 **长期记忆提炼模型**；
+   - 在 **配置 → 触发与联网** 填写全局触发词、实时联网搜索开关、以及用于群内审批定时任务的 **机主微信昵称（Owner）**；
+   - 在 **配置 → 防烧屏待机** 按需调整无操作自动进入待机时长（默认 5 分钟）、显示模式、新闻频道与独立亮度；
+   - 在 **群聊** Tab 按需启停目标群或进入单群详情配置独立模型、人设与 Session Token 预算；在 **工具** Tab 管理定时任务、发邮件与白名单 Webhook。
+   - **OLED 护屏小贴士**：开启无障碍服务后，建议在系统「无障碍 → 微信群聊自动回复辅助」里关闭「快捷方式」悬浮球（保持服务主开关开启），避免系统悬浮球成为静止高亮像素。
 
 ---
 

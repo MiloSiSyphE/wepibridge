@@ -13,6 +13,8 @@ object SessionCompactor {
 
     private val wikiDocBlockRegex = Regex("""<wiki_doc\b[^>]*>[\s\S]*?</wiki_doc>""", RegexOption.IGNORE_CASE)
     private val webSearchBlockRegex = Regex("""<web_search_results\b[^>]*>[\s\S]*?</web_search_results>""", RegexOption.IGNORE_CASE)
+    private val webPageBlockRegex = Regex("""<web_page_content\b[^>]*>[\s\S]*?</web_page_content>""", RegexOption.IGNORE_CASE)
+    private val toolResultBlockRegex = Regex("""<tool_result\b[^>]*>[\s\S]*?</tool_result>""", RegexOption.IGNORE_CASE)
     private val fetchDirectiveRegex = Regex("""\[FETCH_WIKI\s*:[^\]]+\]""", RegexOption.IGNORE_CASE)
     private val webSearchDirectiveRegex = Regex("""\[WEB_SEARCH\s*:[^\]]+\]""", RegexOption.IGNORE_CASE)
     private val longTermTagRegex = Regex("""<long_term>([\s\S]*?)</long_term>""", RegexOption.IGNORE_CASE)
@@ -144,8 +146,11 @@ object SessionCompactor {
         return content
             .replace(wikiDocBlockRegex, "")
             .replace(webSearchBlockRegex, "")
+            .replace(webPageBlockRegex, "")
+            .replace(toolResultBlockRegex, "")
             .replace(fetchDirectiveRegex, "")
             .replace(webSearchDirectiveRegex, "")
+            .let { com.wechatbot.local.tools.ToolProtocolParser.stripAllDirectives(it) }
             .replace("请根据以上补充资料直接自然回复群友刚才的问题，不要再输出 [FETCH_WIKI:...] 指令。", "")
             .replace(Regex("""\n{3,}"""), "\n\n")
             .trim()

@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -19,7 +20,10 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
+import com.wechatbot.local.config.ConfigRepository
 import com.wechatbot.local.log.LogRepository
+import com.wechatbot.local.standby.StandbyActivity
+import com.wechatbot.local.standby.StandbySessionController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,7 +46,61 @@ class WeChatAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // On-demand node/visual inspection runs only when a matched reply is queued.
+        if (event == null) return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString().orEmpty()
+            if (pkg.isNotEmpty() &&
+                pkg != packageName &&
+                pkg != "com.android.systemui" &&
+                pkg != getDefaultLauncherPackage()
+            ) {
+                StandbySessionController.recordUserActivity()
+            }
+        }
+    }
+
+    private fun getDefaultLauncherPackage(): String {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        return try {
+            packageManager.resolveActivity(intent, 0)?.activityInfo?.packageName.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun isCurrentlyOnSafeIdleSurface(): Boolean {
+        val activePkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+        if (activePkg.isEmpty()) return false
+        if (activePkg == packageName) return true
+        val launcher = getDefaultLauncherPackage()
+        return launcher.isNotEmpty() && activePkg == launcher
+    }
+
+    private fun checkAndEnterStandbyOnIdleInternal() {
+        if (StandbySessionController.isStandbyCurrentlyVisible()) return
+        if (GlobalReplyCoordinator.dispatchQueue.pendingCount.value > 0) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && !pm.isInteractive) return
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km != null && km.isKeyguardLocked) return
+
+        val standbyCfg = try {
+            ConfigRepository(applicationContext).load().standbyConfig
+        } catch (_: Exception) {
+            return
+        }
+        if (!StandbySessionController.isIdleTimeoutReached(standbyCfg)) return
+        if (!isCurrentlyOnSafeIdleSurface()) return
+
+        try {
+            StandbySessionController.markUserEnteredStandby()
+            startActivity(StandbyActivity.createRestoreIntent(this))
+            LogRepository.info(
+                "闲置无操作满 ${standbyCfg.idleTimeoutMinutes} 分钟，自动进入 OLED 防烧屏待机台"
+            )
+        } catch (e: Exception) {
+            LogRepository.skip("自动进入防烧屏待机台未生效：${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     override fun onInterrupt() {
@@ -64,6 +122,175 @@ class WeChatAccessibilityService : AccessibilityService() {
         }
         _isConnected.value = false
         super.onDestroy()
+    }
+
+    private suspend fun executeProactiveSearchAndSend(
+        groupName: String,
+        replyText: String
+    ): Result<Unit> {
+        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (keyguardManager?.isKeyguardLocked == true) {
+            return Result.failure(
+                IllegalStateException("手机处于锁屏状态，无障碍无法主动打开微信发消息")
+            )
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Result.failure(IllegalStateException("主动搜索发群消息需要 Android 11+"))
+        }
+
+        val launchIntent = packageManager.getLaunchIntentForPackage(WeChatNotificationService.WECHAT_PACKAGE)
+            ?.apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            }
+            ?: return Result.failure(IllegalStateException("未找到微信应用启动入口"))
+
+        val wakeLock = acquireScreenWakeLockIfNeeded()
+        var weChatOpened = false
+        var statusBarBottom = dp(44f).toInt()
+
+        return try {
+            if (findAllWeChatRoots().isNotEmpty()) {
+                exitWeChatToHome(statusBarBottom)
+                delay(350L)
+            }
+
+            startActivity(launchIntent)
+            val roots = waitForWeChatRoots(timeoutMs = 5000L)
+            if (roots.isEmpty()) {
+                return Result.failure(IllegalStateException("启动微信主页超时"))
+            }
+            weChatOpened = true
+            statusBarBottom = findSystemBarEdge(
+                roots,
+                "android:id/statusBarBackground",
+                bottomEdge = true
+            ) ?: statusBarBottom
+            delay(800L)
+
+            val metrics = resources.displayMetrics
+            val screenWidth = metrics.widthPixels
+            val screenHeight = metrics.heightPixels
+
+            // 1. Tap WeChat main screen's top-right Search icon.
+            val searchNode = findTopSearchNode(findAllWeChatRoots(), screenHeight)
+            if (searchNode != null) {
+                clickNodeOrTapBounds(searchNode)
+            } else {
+                // Standard WeChat main header: '+' is at right edge (~24dp), Search magnifier sits at ~68dp from right.
+                dispatchTap(screenWidth - dp(68f), statusBarBottom + dp(24f))
+            }
+
+            val searchImeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 2400L)
+            if (searchImeTop == null) {
+                return Result.failure(IllegalStateException("点击微信搜索后未检测到搜索输入框弹出"))
+            }
+
+            // 2. Paste groupName into WeChat search box using Gboard clipboard pipeline.
+            if (!copyToClipboard(groupName)) {
+                return Result.failure(IllegalStateException("写入群名到剪贴板失败"))
+            }
+            var pastedGroup = waitAndPasteFromImeSuggestionStrip(groupName, timeoutMs = 1500L)
+            if (!pastedGroup) {
+                findImeWindow()?.let { ime ->
+                    pastedGroup = tryPasteFromImeClipboardPanel(ime, groupName)
+                }
+            }
+            if (!pastedGroup) {
+                // Fallback: long-press top search bar and tap Paste.
+                dispatchTap(screenWidth * 0.45f, statusBarBottom + dp(26f), durationMs = 700L)
+                delay(400L)
+                pastedGroup = clickPasteInAnyWindow()
+            }
+            if (!pastedGroup) {
+                return Result.failure(IllegalStateException("未能将目标群名 [$groupName] 填入微信搜索框"))
+            }
+
+            // 3. Wait for local chat search results and open the target group row.
+            delay(950L)
+            val resultRoots = findAllWeChatRoots()
+            val groupMatchNode = findGroupSearchResultNode(resultRoots, groupName, statusBarBottom)
+            if (groupMatchNode != null) {
+                clickNodeOrTapBounds(groupMatchNode)
+            } else {
+                // Standard WeChat search result: section header ("群聊"/"最常使用") ~96dp, first item ~144dp below status bar.
+                dispatchTap(screenWidth * 0.45f, statusBarBottom + dp(144f))
+            }
+            delay(900L)
+
+            // 4. Inside ChattingMainUI: reuse verified paste + green Send button loop!
+            val chatRoots = findAllWeChatRoots().ifEmpty { roots }
+            val totalNodes = chatRoots.sumOf { collectNodes(it).size }
+            val outcome = if (totalNodes > HIDDEN_TREE_NODE_THRESHOLD) {
+                executeViaNodeTree(groupName, chatRoots, replyText)
+            } else {
+                executeViaVisualGestureFallback(
+                    groupName = groupName,
+                    weChatRoots = chatRoots,
+                    totalNodes = totalNodes,
+                    statusBarBottom = statusBarBottom,
+                    replyText = replyText
+                )
+            }
+
+            if (outcome.sent) {
+                weChatOpened = false
+                Result.success(Unit)
+            } else {
+                Result.failure(outcome.error ?: IllegalStateException("主动搜索进群发送失败"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            if (weChatOpened) {
+                exitWeChatToHome(statusBarBottom)
+            }
+            try {
+                if (wakeLock?.isHeld == true) wakeLock.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun findTopSearchNode(roots: List<AccessibilityNodeInfo>, screenHeight: Int): AccessibilityNodeInfo? {
+        val headerLimit = (screenHeight * 0.16f).toInt()
+        val rect = Rect()
+        for (root in roots) {
+            for (node in collectNodes(root)) {
+                if (!node.isVisibleToUser) continue
+                node.getBoundsInScreen(rect)
+                if (rect.top > headerLimit || rect.bottom <= 0) continue
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val text = node.text?.toString()?.trim().orEmpty()
+                if (desc.equals("搜索", ignoreCase = true) ||
+                    desc.equals("Search", ignoreCase = true) ||
+                    text.equals("搜索", ignoreCase = true)
+                ) {
+                    return node
+                }
+            }
+        }
+        return null
+    }
+
+    private fun findGroupSearchResultNode(
+        roots: List<AccessibilityNodeInfo>,
+        groupName: String,
+        statusBarBottom: Int
+    ): AccessibilityNodeInfo? {
+        val minTop = statusBarBottom + dp(70f).toInt()
+        val rect = Rect()
+        for (root in roots) {
+            for (node in collectNodes(root)) {
+                if (!node.isVisibleToUser) continue
+                node.getBoundsInScreen(rect)
+                if (rect.top < minTop || rect.width() <= 0 || rect.height() <= 0) continue
+                val text = node.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() && WeChatAccessibilityHelper.matchesGroupTitle(text, groupName)) {
+                    return node
+                }
+            }
+        }
+        return null
     }
 
     private suspend fun executeReplyWithRetry(
@@ -439,6 +666,7 @@ class WeChatAccessibilityService : AccessibilityService() {
         }
         performGlobalAction(GLOBAL_ACTION_HOME)
         waitUntilWeChatLeavesForeground(timeoutMs = 1200L)
+        maybeRestoreStandbyScreen()
     }
 
     private suspend fun waitUntilWeChatLeavesForeground(timeoutMs: Long) {
@@ -987,6 +1215,19 @@ class WeChatAccessibilityService : AccessibilityService() {
         delay(200L)
         performGlobalAction(GLOBAL_ACTION_HOME)
         waitUntilWeChatLeavesForeground(timeoutMs = 1200L)
+        maybeRestoreStandbyScreen()
+    }
+
+    private suspend fun maybeRestoreStandbyScreen() {
+        if (GlobalReplyCoordinator.dispatchQueue.pendingCount.value > 1) return
+        if (!StandbySessionController.shouldRestoreAfterWeChatReply(applicationContext)) return
+        delay(320L)
+        try {
+            startActivity(StandbyActivity.createRestoreIntent(this))
+            LogRepository.info("微信发送结束，已自动切回 OLED 防烧屏待机台")
+        } catch (e: Exception) {
+            LogRepository.skip("自动切回待机台未生效：${e.message ?: e.javaClass.simpleName}")
+        }
     }
 
     private fun clickWeChatBackButton(roots: List<AccessibilityNodeInfo>): Boolean {
@@ -1064,6 +1305,31 @@ class WeChatAccessibilityService : AccessibilityService() {
             }
         }
 
+        suspend fun sendProactiveMessageToGroup(
+            groupName: String,
+            cachedIntentProvider: () -> PendingIntent? = { null },
+            replyText: String
+        ): Result<Unit> {
+            return uiReplyMutex.withLock {
+                val service = waitForServiceInstance()
+                    ?: return@withLock Result.failure(
+                        IllegalStateException("无障碍回复兜底服务未连接，无法主动发送定时消息")
+                    )
+                val cachedIntent = cachedIntentProvider()
+                if (cachedIntent != null) {
+                    val fastResult = service.executeReplyWithRetry(
+                        groupName = groupName,
+                        contentIntent = cachedIntent,
+                        fallbackIntentProvider = cachedIntentProvider,
+                        replyText = replyText
+                    )
+                    if (fastResult.isSuccess) return@withLock fastResult
+                    LogRepository.info("[$groupName] 缓存通知 Intent 主动发送未成功，改用微信搜索进群模式重试")
+                }
+                service.executeProactiveSearchAndSend(groupName, replyText)
+            }
+        }
+
         private suspend fun waitForServiceInstance(): WeChatAccessibilityService? {
             instance?.let { return it }
             val deadline = System.currentTimeMillis() + RECONNECT_WAIT_MS
@@ -1072,6 +1338,10 @@ class WeChatAccessibilityService : AccessibilityService() {
                 delay(250L)
             }
             return instance
+        }
+
+        fun maybeEnterStandbyOnIdle() {
+            instance?.checkAndEnterStandbyOnIdleInternal()
         }
     }
 }
