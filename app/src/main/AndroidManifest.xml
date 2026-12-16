@@ -31,6 +31,15 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.GroupProfilesActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".ui.GroupProfileDetailActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".wechat.WeChatNotificationService"
             android:exported="true"

@@ -74,4 +74,52 @@ class LlmApiClientTest {
         assertFalse(LlmApiClient.isRetryableHttpCode(403))
         assertFalse(LlmApiClient.isRetryableHttpCode(404))
     }
+
+    @Test
+    fun parsesKvCacheUsageAcrossOpenAiDeepSeekAndAnthropicFormats() {
+        val openAiJson = """
+            {
+              "choices": [{"message": {"content": "你好"}}],
+              "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 820}
+              }
+            }
+        """.trimIndent()
+        val openAiReply = LlmApiClient.parseReplyWithUsage(openAiJson).getOrThrow()
+        assertEquals("你好", openAiReply.content)
+        assertEquals(1000, openAiReply.usage.promptTokens)
+        assertEquals(820, openAiReply.usage.cachedTokens)
+        assertEquals(82, openAiReply.usage.cacheHitPercent)
+        assertTrue(openAiReply.usage.formatLogSummary().contains("KV命中=820t(82%)"))
+
+        val deepSeekJson = """
+            {
+              "choices": [{"message": {"content": "收到"}}],
+              "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 20,
+                "prompt_cache_hit_tokens": 400
+              }
+            }
+        """.trimIndent()
+        val dsReply = LlmApiClient.parseReplyWithUsage(deepSeekJson).getOrThrow()
+        assertEquals(400, dsReply.usage.cachedTokens)
+        assertEquals(80, dsReply.usage.cacheHitPercent)
+
+        val anthropicJson = """
+            {
+              "choices": [{"message": {"content": "OK"}}],
+              "usage": {
+                "prompt_tokens": 600,
+                "completion_tokens": 30,
+                "cache_read_input_tokens": 450
+              }
+            }
+        """.trimIndent()
+        val claudeReply = LlmApiClient.parseReplyWithUsage(anthropicJson).getOrThrow()
+        assertEquals(450, claudeReply.usage.cachedTokens)
+        assertEquals(75, claudeReply.usage.cacheHitPercent)
+    }
 }

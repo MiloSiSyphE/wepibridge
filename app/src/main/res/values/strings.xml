@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">微信群聊助手</string>
-    <string name="app_subtitle">通知监听 + RemoteInput / 无障碍兜底自动回复</string>
+    <string name="app_subtitle">通知监听 + RemoteInput / 无障碍兜底 + 群独立三层记忆</string>
     <string name="notification_listener_label">微信群聊 AI 回复监听</string>
     <string name="accessibility_service_label">微信群聊自动回复辅助</string>
     <string name="accessibility_service_desc">当微信通知不提供系统 RemoteInput 快捷回复通道时，仅在收到触发词消息后代为填入回复文本、点击发送并退回桌面。</string>
@@ -25,24 +25,32 @@
     <string name="status_post_notif_granted">通知显示权限：已授予</string>
     <string name="status_post_notif_missing">通知显示权限：未授予（保活通知可能不可见）</string>
 
-    <string name="section_config_title">大模型与触发配置</string>
+    <string name="section_groups_title">群 Profile 与独立记忆</string>
+    <string name="groups_summary_format">已管理 %1$d 个群 · 已启用 %2$d 个 · 含长期记忆 %3$d 个</string>
+    <string name="switch_allow_new_groups">新发现的群默认允许自动回复（关闭=白名单模式）</string>
+    <string name="btn_manage_groups">管理群 Profile 与记忆</string>
+
+    <string name="section_config_title">全局默认模型与人设</string>
     <string name="hint_api_base_url">API Base URL（OpenAI 兼容接口）</string>
     <string name="hint_api_key">API Key</string>
-    <string name="hint_model_name">Model Name（模型名称）</string>
+    <string name="hint_model_name">默认主模型（Model Name）</string>
+    <string name="hint_summary_model_name">长期记忆提炼模型（可选，留空同主模型）</string>
     <string name="btn_fetch_models">拉取模型</string>
     <string name="btn_fetching_models">拉取中…</string>
     <string name="dialog_pick_model_title">选择模型（共 %1$d 个）</string>
-    <string name="hint_trigger_keywords">触发关键词（多个用英文或中文逗号分隔）</string>
+    <string name="hint_trigger_keywords">全局触发关键词（多个用英文或中文逗号分隔）</string>
+    <string name="switch_web_search_enabled">开启实时联网搜索（Web Search，内置免 Key 引擎）</string>
+    <string name="hint_search_api_key">Tavily Search API Key（可选，留空自动使用内置免 Key 搜索）</string>
     <string name="hint_group_whitelist">群白名单（留空响应所有群，多个用逗号或换行分隔）</string>
-    <string name="hint_system_prompt">System Prompt（机器人人设提示词）</string>
-    <string name="btn_save_config">保存配置</string>
+    <string name="hint_system_prompt">全局默认 System Prompt（单群未覆盖时生效）</string>
+    <string name="btn_save_config">保存全局配置</string>
     <string name="btn_reset_defaults">恢复默认</string>
 
     <string name="section_logs_title">实时运行日志</string>
-    <string name="memory_count_format">当前记忆群数：%1$d（每群保留 6 轮）</string>
-    <string name="btn_clear_memory">清空记忆</string>
+    <string name="memory_count_format">本地 SQLite 记忆群数：%1$d（L1 旁听 + L2 短期 + L3 长期）</string>
+    <string name="btn_clear_memory">清空近期记忆</string>
     <string name="btn_clear_logs">清空日志</string>
-    <string name="logs_empty_hint">暂无日志。收到微信群 @ 消息后，这里会实时显示解析、过滤、大模型请求与发送结果。</string>
+    <string name="logs_empty_hint">暂无日志。收到微信群消息后，这里会实时显示旁听记录、引用/@解析、大模型请求与发送结果。</string>
 
     <string name="keepalive_channel_name">前台保活状态</string>
     <string name="keepalive_channel_desc">保持微信群聊助手在闲置 Pixel 设备后台持续监听通知</string>
@@ -50,15 +58,68 @@
     <string name="keepalive_notif_text_active">正在监听微信群通知并保持后台活跃</string>
     <string name="keepalive_notif_text_paused">已暂停自动回复（保活服务仍常驻）</string>
 
-    <string name="toast_config_saved">配置已保存到本地</string>
-    <string name="toast_config_reset">已恢复默认配置</string>
+    <string name="toast_config_saved">全局配置已保存到本地</string>
+    <string name="toast_config_reset">已恢复默认全局配置</string>
     <string name="toast_invalid_url">API Base URL 必须以 https:// 开头</string>
     <string name="toast_empty_model">Model Name 不能为空</string>
     <string name="toast_missing_api_key">请先填写 API Key</string>
     <string name="toast_fetch_models_failed">拉取模型失败：%1$s</string>
     <string name="toast_model_selected">已选择模型：%1$s</string>
-    <string name="toast_memory_cleared">已清空全部群聊记忆</string>
+    <string name="toast_memory_cleared">已清空全部群的近期对话和旁听记录（长期记忆保留）</string>
     <string name="toast_post_notif_granted">已获得通知显示权限</string>
     <string name="toast_post_notif_denied">未授予通知权限，请在系统设置中手动开启</string>
     <string name="toast_cannot_open_settings">无法直接打开系统设置页面，请手动前往系统设置</string>
+
+    <!-- Group Profiles List -->
+    <string name="title_group_profiles">群 Profile 与记忆</string>
+    <string name="subtitle_group_profiles">收到微信群通知时自动发现群，并按稳定通知 ID 隔离记忆与人设；群改名后记忆不丢失。</string>
+    <string name="btn_back">返回</string>
+    <string name="btn_add_group">+ 添加群</string>
+    <string name="empty_group_profiles_hint">暂无已管理的群。\n你可以点击右上角「+ 添加群」手动预配置，或等待收到微信群消息后自动发现。</string>
+    <string name="dialog_add_group_title">手动添加群 Profile</string>
+    <string name="dialog_add_group_hint">输入微信群名称（与通知标题一致）</string>
+    <string name="btn_confirm_add">添加并配置</string>
+    <string name="toast_group_name_empty">群名称不能为空</string>
+    <string name="toast_group_exists_opened">该群已存在，已打开配置</string>
+    <string name="group_aliases_format">曾用名：%1$s</string>
+    <string name="group_id_bound">已绑定稳定群 ID</string>
+    <string name="group_id_pending">待收到该群首条消息后自动绑定 ID</string>
+
+    <!-- Group Profile Detail -->
+    <string name="title_group_profile_detail">群 Profile 设置</string>
+    <string name="section_group_persona">基础开关与人设覆盖</string>
+    <string name="switch_group_enabled">启用该群自动回复与旁听记录</string>
+    <string name="hint_group_trigger_override">独立触发词（留空继承全局，多个用逗号分隔）</string>
+    <string name="hint_group_model_override">独立模型（留空继承全局）</string>
+    <string name="hint_group_system_prompt_override">独立人设 System Prompt（留空继承全局）</string>
+    <string name="hint_group_max_reply_chars">回复字数建议上限（0 表示不限制）</string>
+
+    <string name="section_group_memory_policy">三层记忆策略</string>
+    <string name="group_memory_stats_format">当前状态：%1$s · 旁听(L1) %2$d 条 · 长期(L3) %3$d 字</string>
+    <string name="switch_ambient_enabled">开启群内旁听背景（L1，按增量附尾，零费用记录非@消息）</string>
+    <string name="hint_ambient_max_messages">L1 旁听单次增量上限（默认 20，45 分钟内有效）</string>
+    <string name="hint_session_max_tokens">L2 单 Session Token 压缩上限（默认 24000，支持 4000～50000；空闲60分且超8K自动冷却压缩）</string>
+    <string name="hint_short_term_max_rounds">L2 单 Session 安全轮数上限（默认 40 轮，0 表示无历史）</string>
+    <string name="switch_long_term_enabled">开启长期记忆与自动提炼（L3，每 4 轮自动整理）</string>
+
+    <string name="section_group_long_term">本群长期记忆卡片（L3）</string>
+    <string name="hint_long_term_memory">采用渐进式按需披露（L0 只放一行索引，聊到相关内容时再展开全文，最多 1000 字）。群内支持：@触发词 记住：内容、引用后 @触发词 记住、@触发词 查看记忆、@触发词 新开会话、@触发词 遗忘全部。</string>
+    <string name="btn_summarize_now">立即提炼长期记忆</string>
+    <string name="btn_summarizing_now">提炼中…</string>
+    <string name="btn_clear_group_recent">清空近期(L1+L2)</string>
+    <string name="btn_clear_group_all">清空全部记忆</string>
+    <string name="btn_save_profile">保存 Profile</string>
+    <string name="btn_delete_profile">删除该群</string>
+
+    <string name="toast_profile_saved">群 Profile 已保存</string>
+    <string name="toast_profile_deleted">已删除该群及其全部本地记忆</string>
+    <string name="toast_group_recent_cleared">已清空该群近期对话和旁听记录</string>
+    <string name="toast_group_all_cleared">已清空该群全部记忆（含长期记忆）</string>
+    <string name="toast_summary_success">长期记忆提炼完成并已保存</string>
+    <string name="toast_summary_failed">提炼失败：%1$s</string>
+    <string name="dialog_delete_group_title">确认删除群 Profile？</string>
+    <string name="dialog_delete_group_msg">将同时删除「%1$s」的独立配置以及全部本地三层记忆，且无法恢复。</string>
+    <string name="dialog_clear_all_title">确认清空全部记忆？</string>
+    <string name="dialog_clear_all_msg">将清空「%1$s」的旁听背景、短期对话和长期记忆卡片。</string>
+    <string name="btn_confirm">确认</string>
 </resources>

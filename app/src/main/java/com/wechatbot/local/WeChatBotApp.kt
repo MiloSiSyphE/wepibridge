@@ -3,13 +3,19 @@ package com.wechatbot.local
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import com.wechatbot.local.config.ConfigRepository
+import com.wechatbot.local.memory.MemoryProfileRepository
 import com.wechatbot.local.service.KeepAliveForegroundService
+import com.wechatbot.local.wiki.WikiRepository
 
 class WeChatBotApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
         createKeepAliveNotificationChannel()
+        WikiRepository.init(this)
+        MemoryProfileRepository.init(this)
+        MemoryProfileRepository.migrateLegacyWhitelistIfNeeded(ConfigRepository(this).load())
     }
 
     private fun createKeepAliveNotificationChannel() {

@@ -86,19 +86,29 @@ class WeChatAccessibilityService : AccessibilityService() {
 
         return try {
             for (attempt in 1..MAX_UI_ATTEMPTS) {
-                val activeIntent = if (attempt == 1) {
-                    contentIntent
-                } else {
-                    fallbackIntentProvider() ?: contentIntent
+                // If WeChat is somehow still in foreground (e.g. another chat still closing),
+                // cleanly exit to Home first so the target group's contentIntent routes reliably.
+                if (findAllWeChatRoots().isNotEmpty()) {
+                    LogRepository.info("[$groupName] 检测到微信仍停留在前台，先退回桌面再打开目标群")
+                    exitWeChatToHome(lastStatusBarBottom)
+                    delay(350L)
                 }
+
+                // Always prefer the freshest group PendingIntent captured while waiting in queue.
+                val freshIntent = fallbackIntentProvider()
+                val activeIntent = freshIntent ?: contentIntent
 
                 try {
                     launchContentIntent(activeIntent)
                 } catch (e: PendingIntent.CanceledException) {
-                    val freshIntent = fallbackIntentProvider()
-                    if (freshIntent != null && freshIntent != activeIntent) {
-                        LogRepository.info("[$groupName] 原通知 Intent 已过期，切换最新群通知 Intent 重试")
-                        launchContentIntent(freshIntent)
+                    val alternateIntent = if (activeIntent === contentIntent) {
+                        fallbackIntentProvider()
+                    } else {
+                        contentIntent
+                    }
+                    if (alternateIntent != null && alternateIntent !== activeIntent) {
+                        LogRepository.info("[$groupName] 通知 Intent 已失效，切换备用群通知 Intent 重试")
+                        launchContentIntent(alternateIntent)
                     } else {
                         throw e
                     }
@@ -419,15 +429,26 @@ class WeChatAccessibilityService : AccessibilityService() {
     private suspend fun exitWeChatToHome(statusBarBottom: Int) {
         // Tap WeChat's top-left back arrow to exit ChattingMainUI even while Gboard is open.
         dispatchTap(dp(28f), statusBarBottom + dp(24f))
-        delay(420L)
-        // If still inside WeChat (e.g. if keyboard absorbed anything), tap back arrow once more only if needed.
+        delay(450L)
+        // If keyboard is still visible (e.g. first tap was absorbed), dismiss IME then exit chat.
         if (findImeWindow() != null) {
             performGlobalAction(GLOBAL_ACTION_BACK)
-            delay(250L)
+            delay(280L)
             dispatchTap(dp(28f), statusBarBottom + dp(24f))
-            delay(300L)
+            delay(360L)
         }
         performGlobalAction(GLOBAL_ACTION_HOME)
+        waitUntilWeChatLeavesForeground(timeoutMs = 1200L)
+    }
+
+    private suspend fun waitUntilWeChatLeavesForeground(timeoutMs: Long) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (findAllWeChatRoots().isEmpty() && findImeWindow() == null) {
+                return
+            }
+            delay(150L)
+        }
     }
 
     private suspend fun copyToClipboard(text: String): Boolean = withContext(Dispatchers.Main) {
@@ -965,6 +986,7 @@ class WeChatAccessibilityService : AccessibilityService() {
 
         delay(200L)
         performGlobalAction(GLOBAL_ACTION_HOME)
+        waitUntilWeChatLeavesForeground(timeoutMs = 1200L)
     }
 
     private fun clickWeChatBackButton(roots: List<AccessibilityNodeInfo>): Boolean {

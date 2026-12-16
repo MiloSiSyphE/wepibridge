@@ -34,7 +34,7 @@ import com.wechatbot.local.config.ConfigRepository
 import com.wechatbot.local.databinding.ActivityMainBinding
 import com.wechatbot.local.llm.LlmApiClient
 import com.wechatbot.local.log.LogRepository
-import com.wechatbot.local.memory.ConversationMemoryStore
+import com.wechatbot.local.memory.MemoryProfileRepository
 import com.wechatbot.local.service.KeepAliveForegroundService
 import com.wechatbot.local.wechat.WeChatAccessibilityService
 import com.wechatbot.local.wechat.WeChatNotificationService
@@ -70,6 +70,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         configRepository = ConfigRepository(this)
+        MemoryProfileRepository.init(this)
+        MemoryProfileRepository.migrateLegacyWhitelistIfNeeded(configRepository.load())
 
         setupWindowInsets()
         setupLogsRecyclerView()
@@ -135,13 +137,16 @@ class MainActivity : AppCompatActivity() {
     private fun populateForm(config: BotConfig) {
         suppressSwitchCallback = true
         binding.switchBotEnabled.isChecked = config.botEnabled
+        binding.switchAllowNewGroups.isChecked = config.defaultAllowNewGroups
+        binding.switchWebSearchEnabled.isChecked = config.webSearchEnabled
         suppressSwitchCallback = false
 
         binding.etApiBaseUrl.setText(config.apiBaseUrl)
         binding.etApiKey.setText(config.apiKey)
         binding.etModelName.setText(config.modelName)
+        binding.etSummaryModelName.setText(config.summaryModelName)
         binding.etTriggerKeywords.setText(config.triggerKeywordsRaw)
-        binding.etGroupWhitelist.setText(config.groupWhitelistRaw)
+        binding.etSearchApiKey.setText(config.searchApiKey)
         binding.etSystemPrompt.setText(config.systemPrompt)
     }
 
@@ -158,6 +163,34 @@ class MainActivity : AppCompatActivity() {
                     KeepAliveForegroundService.start(this)
                 }
             }
+        }
+
+        binding.switchAllowNewGroups.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchCallback) return@setOnCheckedChangeListener
+            configRepository.setDefaultAllowNewGroups(isChecked)
+            LogRepository.info(
+                if (isChecked) {
+                    "新发现的群策略已切换为：默认允许自动回复"
+                } else {
+                    "新发现的群策略已切换为：白名单模式（仅已启用的群生效）"
+                }
+            )
+        }
+
+        binding.switchWebSearchEnabled.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchCallback) return@setOnCheckedChangeListener
+            configRepository.setWebSearchEnabled(isChecked)
+            LogRepository.info(
+                if (isChecked) {
+                    "已开启实时联网搜索（Web Search）"
+                } else {
+                    "已关闭实时联网搜索（Web Search）"
+                }
+            )
+        }
+
+        binding.btnManageGroups.setOnClickListener {
+            startActivity(Intent(this, GroupProfilesActivity::class.java))
         }
 
         binding.btnNotificationSettings.setOnClickListener {
@@ -214,9 +247,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnClearMemory.setOnClickListener {
-            ConversationMemoryStore.clearAll()
+            MemoryProfileRepository.clearAllGroupsRecentMemory()
             Toast.makeText(this, R.string.toast_memory_cleared, Toast.LENGTH_SHORT).show()
-            LogRepository.info("已手动清空全部群聊对话记忆")
+            LogRepository.info("已手动清空全部群的近期对话和旁听记忆（长期记忆保留）")
         }
 
         binding.btnClearLogs.setOnClickListener {
@@ -249,14 +282,19 @@ class MainActivity : AppCompatActivity() {
             ?: BotConfig.DEFAULT_TRIGGER_KEYWORDS
         binding.etTriggerKeywords.setText(triggerKeywordsRaw)
 
+        val existing = configRepository.load()
         val newConfig = BotConfig(
             apiBaseUrl = rawUrl,
             apiKey = binding.etApiKey.text?.toString()?.trim().orEmpty(),
             modelName = modelName,
+            summaryModelName = binding.etSummaryModelName.text?.toString()?.trim().orEmpty(),
             triggerKeywordsRaw = triggerKeywordsRaw,
-            groupWhitelistRaw = binding.etGroupWhitelist.text?.toString()?.trim().orEmpty(),
+            groupWhitelistRaw = existing.groupWhitelistRaw,
             systemPrompt = binding.etSystemPrompt.text?.toString()?.trim().orEmpty(),
-            botEnabled = binding.switchBotEnabled.isChecked
+            botEnabled = binding.switchBotEnabled.isChecked,
+            defaultAllowNewGroups = binding.switchAllowNewGroups.isChecked,
+            webSearchEnabled = binding.switchWebSearchEnabled.isChecked,
+            searchApiKey = binding.etSearchApiKey.text?.toString()?.trim().orEmpty()
         )
         configRepository.save(newConfig)
 
@@ -371,7 +409,20 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 launch {
-                    ConversationMemoryStore.activeGroupCount.collect { count ->
+                    MemoryProfileRepository.profiles.collect { profiles ->
+                        val enabledCount = profiles.count { it.enabled }
+                        val longTermCount = profiles.count { it.longTermMemory.isNotBlank() }
+                        binding.tvGroupsSummary.text = getString(
+                            R.string.groups_summary_format,
+                            profiles.size,
+                            enabledCount,
+                            longTermCount
+                        )
+                    }
+                }
+
+                launch {
+                    MemoryProfileRepository.activeMemoryGroupCount.collect { count ->
                         binding.tvMemoryCount.text = getString(R.string.memory_count_format, count)
                     }
                 }

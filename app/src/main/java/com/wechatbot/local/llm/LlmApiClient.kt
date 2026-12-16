@@ -18,6 +18,33 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
+data class LlmUsage(
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val cachedTokens: Int = 0
+) {
+    val cacheHitPercent: Int
+        get() = if (promptTokens > 0 && cachedTokens > 0) {
+            ((cachedTokens * 100.0) / promptTokens).toInt().coerceIn(0, 100)
+        } else {
+            0
+        }
+
+    fun formatLogSummary(): String {
+        if (promptTokens <= 0 && completionTokens <= 0) return ""
+        return if (cachedTokens > 0) {
+            "prompt=${promptTokens}t, KV命中=${cachedTokens}t(${cacheHitPercent}%), out=${completionTokens}t"
+        } else {
+            "prompt=${promptTokens}t, KV命中=0t, out=${completionTokens}t"
+        }
+    }
+}
+
+data class LlmReply(
+    val content: String,
+    val usage: LlmUsage = LlmUsage()
+)
+
 object LlmApiClient {
 
     private const val MAX_CHAT_ATTEMPTS = 3
@@ -83,6 +110,20 @@ object LlmApiClient {
         userPrompt: String,
         onRetry: ((attempt: Int, maxAttempts: Int, reason: String) -> Unit)? = null
     ): Result<String> {
+        return chatCompletionWithUsage(
+            config = config,
+            history = history,
+            userPrompt = userPrompt,
+            onRetry = onRetry
+        ).map { it.content }
+    }
+
+    suspend fun chatCompletionWithUsage(
+        config: BotConfig,
+        history: List<ChatMessage>,
+        userPrompt: String,
+        onRetry: ((attempt: Int, maxAttempts: Int, reason: String) -> Unit)? = null
+    ): Result<LlmReply> {
         val apiKey = config.apiKey.trim()
         if (apiKey.isEmpty()) {
             return Result.failure(IllegalStateException("未配置 API Key"))
@@ -105,7 +146,7 @@ object LlmApiClient {
             userPrompt = userPrompt
         ).toString()
 
-        var lastResult: Result<String> = Result.failure(IllegalStateException("未知请求错误"))
+        var lastResult: Result<LlmReply> = Result.failure(IllegalStateException("未知请求错误"))
         for (attempt in 1..MAX_CHAT_ATTEMPTS) {
             val request = Request.Builder()
                 .url(endpoint)
@@ -114,7 +155,7 @@ object LlmApiClient {
                 .post(payloadJson.toRequestBody(jsonMediaType))
                 .build()
 
-            val result = executeRequest(request, ::parseReplyContent)
+            val result = executeRequest(request, ::parseReplyWithUsage)
             if (result.isSuccess) return result
 
             lastResult = result
@@ -246,7 +287,7 @@ object LlmApiClient {
         }
     }
 
-    private fun parseReplyContent(bodyString: String): Result<String> {
+    internal fun parseReplyWithUsage(bodyString: String): Result<LlmReply> {
         if (bodyString.isBlank()) {
             return Result.failure(IllegalStateException("模型返回空响应"))
         }
@@ -266,13 +307,37 @@ object LlmApiClient {
             }
             val content = messageObj.optString("content", "").trim()
             if (content.isEmpty()) {
-                Result.failure(IllegalStateException("模型返回内容为空白"))
-            } else {
-                Result.success(content)
+                return Result.failure(IllegalStateException("模型返回内容为空白"))
             }
+
+            val usage = parseUsage(root.optJSONObject("usage"))
+            Result.success(LlmReply(content = content, usage = usage))
         } catch (e: Exception) {
             Result.failure(IllegalStateException("解析模型响应 JSON 失败: ${e.message}", e))
         }
+    }
+
+    private fun parseUsage(usageObj: JSONObject?): LlmUsage {
+        if (usageObj == null) return LlmUsage()
+        val promptTokens = usageObj.optInt("prompt_tokens", usageObj.optInt("input_tokens", 0))
+            .coerceAtLeast(0)
+        val completionTokens = usageObj.optInt("completion_tokens", usageObj.optInt("output_tokens", 0))
+            .coerceAtLeast(0)
+
+        val detailsCached = usageObj.optJSONObject("prompt_tokens_details")
+            ?.optInt("cached_tokens", 0)
+            ?: 0
+        val deepseekCached = usageObj.optInt("prompt_cache_hit_tokens", 0)
+        val anthropicCached = usageObj.optInt("cache_read_input_tokens", 0)
+        val cachedTokens = listOf(detailsCached, deepseekCached, anthropicCached)
+            .firstOrNull { it > 0 }
+            ?: 0
+
+        return LlmUsage(
+            promptTokens = promptTokens,
+            completionTokens = completionTokens,
+            cachedTokens = cachedTokens
+        )
     }
 
     private fun parseModelsList(bodyString: String): Result<List<String>> {
