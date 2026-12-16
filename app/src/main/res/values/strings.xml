@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">微信群聊助手</string>
+    <string name="app_subtitle">通知监听 + RemoteInput / 无障碍兜底自动回复</string>
+    <string name="notification_listener_label">微信群聊 AI 回复监听</string>
+    <string name="accessibility_service_label">微信群聊自动回复辅助</string>
+    <string name="accessibility_service_desc">当微信通知不提供系统 RemoteInput 快捷回复通道时，仅在收到触发词消息后代为填入回复文本、点击发送并退回桌面。</string>
+
+    <string name="section_status_title">运行状态与权限</string>
+    <string name="switch_bot_enabled">开启自动回复</string>
+    <string name="btn_notification_settings">开启通知使用权</string>
+    <string name="btn_accessibility_settings">开启无障碍服务</string>
+    <string name="btn_request_post_notif">授予通知权限</string>
+    <string name="btn_battery_settings">电池不受限制</string>
+    <string name="btn_start_keepalive">启动保活服务</string>
+    <string name="btn_stop_keepalive">停止保活服务</string>
+
+    <string name="status_listener_connected">通知使用权：已授权且监听已连接</string>
+    <string name="status_listener_granted_reconnecting">通知使用权：已授权（等待系统绑定服务）</string>
+    <string name="status_listener_missing">通知使用权：未授权（请点击下方按钮开启）</string>
+    <string name="status_accessibility_connected">无障碍回复兜底：已开启并连接</string>
+    <string name="status_accessibility_missing">无障碍回复兜底：未开启（微信 8.0 无 RemoteInput 时必开）</string>
+    <string name="status_keepalive_running">前台保活服务：运行中</string>
+    <string name="status_keepalive_stopped">前台保活服务：未启动</string>
+    <string name="status_post_notif_granted">通知显示权限：已授予</string>
+    <string name="status_post_notif_missing">通知显示权限：未授予（保活通知可能不可见）</string>
+
+    <string name="section_config_title">大模型与触发配置</string>
+    <string name="hint_api_base_url">API Base URL（OpenAI 兼容接口）</string>
+    <string name="hint_api_key">API Key</string>
+    <string name="hint_model_name">Model Name（模型名称）</string>
+    <string name="btn_fetch_models">拉取模型</string>
+    <string name="btn_fetching_models">拉取中…</string>
+    <string name="dialog_pick_model_title">选择模型（共 %1$d 个）</string>
+    <string name="hint_trigger_keywords">触发关键词（多个用英文或中文逗号分隔）</string>
+    <string name="hint_group_whitelist">群白名单（留空响应所有群，多个用逗号或换行分隔）</string>
+    <string name="hint_system_prompt">System Prompt（机器人人设提示词）</string>
+    <string name="btn_save_config">保存配置</string>
+    <string name="btn_reset_defaults">恢复默认</string>
+
+    <string name="section_logs_title">实时运行日志</string>
+    <string name="memory_count_format">当前记忆群数：%1$d（每群保留 6 轮）</string>
+    <string name="btn_clear_memory">清空记忆</string>
+    <string name="btn_clear_logs">清空日志</string>
+    <string name="logs_empty_hint">暂无日志。收到微信群 @ 消息后，这里会实时显示解析、过滤、大模型请求与发送结果。</string>
+
+    <string name="keepalive_channel_name">前台保活状态</string>
+    <string name="keepalive_channel_desc">保持微信群聊助手在闲置 Pixel 设备后台持续监听通知</string>
+    <string name="keepalive_notif_title">微信群聊助手运行中</string>
+    <string name="keepalive_notif_text_active">正在监听微信群通知并保持后台活跃</string>
+    <string name="keepalive_notif_text_paused">已暂停自动回复（保活服务仍常驻）</string>
+
+    <string name="toast_config_saved">配置已保存到本地</string>
+    <string name="toast_config_reset">已恢复默认配置</string>
+    <string name="toast_invalid_url">API Base URL 必须以 https:// 开头</string>
+    <string name="toast_empty_model">Model Name 不能为空</string>
+    <string name="toast_missing_api_key">请先填写 API Key</string>
+    <string name="toast_fetch_models_failed">拉取模型失败：%1$s</string>
+    <string name="toast_model_selected">已选择模型：%1$s</string>
+    <string name="toast_memory_cleared">已清空全部群聊记忆</string>
+    <string name="toast_post_notif_granted">已获得通知显示权限</string>
+    <string name="toast_post_notif_denied">未授予通知权限，请在系统设置中手动开启</string>
+    <string name="toast_cannot_open_settings">无法直接打开系统设置页面，请手动前往系统设置</string>
+</resources>

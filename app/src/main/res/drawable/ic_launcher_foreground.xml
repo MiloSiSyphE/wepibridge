@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Chat bubble inside 72dp adaptive safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,28C37.4,28 24,38.8 24,52.2C24,59.7 28.2,66.4 34.8,70.8L31.8,80.2L42.5,74.8C46.1,75.8 50,76.4 54,76.4C70.6,76.4 84,65.6 84,52.2C84,38.8 70.6,28 54,28Z" />
+    <!-- Bot eyes -->
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M43,52.2m-4.5,0a4.5,4.5 0,1 1,9 0a4.5,4.5 0,1 1,-9 0" />
+    <path
+        android:fillColor="#07C160"
+        android:pathData="M65,52.2m-4.5,0a4.5,4.5 0,1 1,9 0a4.5,4.5 0,1 1,-9 0" />
+    <!-- Bot smile arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M45,61C47.5,64 51,65.2 54,65.2C57,65.2 60.5,64 63,61"
+        android:strokeColor="#07C160"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+</vector>
