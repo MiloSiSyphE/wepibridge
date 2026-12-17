@@ -16,6 +16,7 @@ data class ScheduledJob(
     val enabled: Boolean = true,
     val approvalStatus: String = APPROVAL_APPROVED,
     val requestedBy: String = "",
+    val retryCount: Int = 0,
     val lastRunAt: Long = 0L,
     val lastResult: String = "",
     val createdAt: Long = 0L

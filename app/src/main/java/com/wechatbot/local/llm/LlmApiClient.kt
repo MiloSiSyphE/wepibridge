@@ -6,9 +6,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -47,8 +49,8 @@ data class LlmReply(
 
 object LlmApiClient {
 
-    private const val MAX_CHAT_ATTEMPTS = 3
-    private val RETRY_BACKOFF_MS = longArrayOf(1500L, 3000L)
+    private const val MAX_CHAT_ATTEMPTS = 4
+    private val RETRY_BACKOFF_MS = longArrayOf(2_000L, 5_000L, 10_000L)
 
     private class HttpStatusException(
         val code: Int,
@@ -58,14 +60,35 @@ object LlmApiClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    // Dedicated HTTP/1.1 no-keepalive fallback client to recover cleanly from stale HTTP/2
+    // streams or transparent proxy "connection closed" resets after long overnight idle windows.
+    private val http1FallbackClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
         .retryOnConnectionFailure(true)
         .build()
 
     fun isRetryableHttpCode(code: Int): Boolean {
         return code == 408 || code == 429 || code in 500..599
+    }
+
+    internal fun shouldUseHttp1Fallback(
+        attempt: Int,
+        lastError: Throwable?,
+        freshConnection: Boolean
+    ): Boolean {
+        if (attempt >= 3) return true
+        if (attempt >= 2 && lastError is IOException) return true
+        return freshConnection && attempt >= 2
     }
 
     fun normalizeEndpointUrl(rawUrl: String): String {
@@ -108,12 +131,14 @@ object LlmApiClient {
         config: BotConfig,
         history: List<ChatMessage>,
         userPrompt: String,
+        freshConnection: Boolean = false,
         onRetry: ((attempt: Int, maxAttempts: Int, reason: String) -> Unit)? = null
     ): Result<String> {
         return chatCompletionWithUsage(
             config = config,
             history = history,
             userPrompt = userPrompt,
+            freshConnection = freshConnection,
             onRetry = onRetry
         ).map { it.content }
     }
@@ -122,6 +147,7 @@ object LlmApiClient {
         config: BotConfig,
         history: List<ChatMessage>,
         userPrompt: String,
+        freshConnection: Boolean = false,
         onRetry: ((attempt: Int, maxAttempts: Int, reason: String) -> Unit)? = null
     ): Result<LlmReply> {
         val apiKey = config.apiKey.trim()
@@ -147,19 +173,33 @@ object LlmApiClient {
         ).toString()
 
         var lastResult: Result<LlmReply> = Result.failure(IllegalStateException("未知请求错误"))
+        var lastError: Throwable? = null
+        if (freshConnection) {
+            httpClient.connectionPool.evictAll()
+        }
         for (attempt in 1..MAX_CHAT_ATTEMPTS) {
-            val request = Request.Builder()
+            val useFresh = freshConnection || attempt > 1
+            val useHttp1 = shouldUseHttp1Fallback(attempt, lastError, freshConnection)
+            if (useFresh) {
+                httpClient.connectionPool.evictAll()
+            }
+
+            val requestBuilder = Request.Builder()
                 .url(endpoint)
                 .header("Authorization", "Bearer $apiKey")
                 .header("Content-Type", "application/json; charset=utf-8")
                 .post(payloadJson.toRequestBody(jsonMediaType))
-                .build()
+            if (useFresh || useHttp1) {
+                requestBuilder.header("Connection", "close")
+            }
 
-            val result = executeRequest(request, ::parseReplyWithUsage)
+            val client = if (useHttp1) http1FallbackClient else httpClient
+            val result = executeRequest(requestBuilder.build(), ::parseReplyWithUsage, client)
             if (result.isSuccess) return result
 
             lastResult = result
             val err = result.exceptionOrNull()
+            lastError = err
             val retryable = when (err) {
                 is IOException -> true
                 is HttpStatusException -> isRetryableHttpCode(err.code)
@@ -170,7 +210,7 @@ object LlmApiClient {
                 break
             }
 
-            val backoffMs = RETRY_BACKOFF_MS.getOrElse(attempt - 1) { 3000L }
+            val backoffMs = RETRY_BACKOFF_MS.getOrElse(attempt - 1) { 10_000L }
             onRetry?.invoke(attempt + 1, MAX_CHAT_ATTEMPTS, err?.message ?: "网络波动")
             delay(backoffMs)
         }
@@ -232,10 +272,11 @@ object LlmApiClient {
 
     private suspend fun <T> executeRequest(
         request: Request,
-        parser: (String) -> Result<T>
+        parser: (String) -> Result<T>,
+        client: OkHttpClient = httpClient
     ): Result<T> =
         suspendCancellableCoroutine { continuation ->
-            val call = httpClient.newCall(request)
+            val call = client.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
 
             call.enqueue(object : Callback {

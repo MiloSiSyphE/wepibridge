@@ -1,9 +1,11 @@
 package com.wechatbot.local
 
 import com.wechatbot.local.config.BotConfig
+import com.wechatbot.local.llm.LlmApiClient
 import com.wechatbot.local.tools.ApprovalDecision
 import com.wechatbot.local.tools.OwnerApprovalParser
 import com.wechatbot.local.tools.ScheduledJob
+import com.wechatbot.local.tools.TodoAndToolsRepository
 import com.wechatbot.local.tools.ToolDirective
 import com.wechatbot.local.tools.ToolProtocolParser
 import com.wechatbot.local.wechat.ExtractedMessage
@@ -14,6 +16,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class OwnerApprovalAndToolsFixTest {
 
@@ -149,5 +152,64 @@ class OwnerApprovalAndToolsFixTest {
         assertTrue(cfg.isOwnerSender("群主一号"))
         assertTrue(cfg.isOwnerSender("owneralias"))
         assertFalse(cfg.isOwnerSender("群友A"))
+    }
+
+    @Test
+    fun retryPlanHttp1FallbackAndScheduleListFormattingWork() {
+        // Delayed retry backoff: +5m -> +15m -> +30m -> exhausted (null)
+        assertEquals(5, TodoAndToolsRepository.computeFailureRetryDelayMinutes(0))
+        assertEquals(15, TodoAndToolsRepository.computeFailureRetryDelayMinutes(1))
+        assertEquals(30, TodoAndToolsRepository.computeFailureRetryDelayMinutes(2))
+        assertNull(TodoAndToolsRepository.computeFailureRetryDelayMinutes(3))
+
+        // OkHttp HTTP/1.1 fallback after IOException ("connection closed")
+        assertFalse(LlmApiClient.shouldUseHttp1Fallback(1, null, freshConnection = false))
+        assertTrue(LlmApiClient.shouldUseHttp1Fallback(2, IOException("connection closed"), freshConnection = false))
+        assertFalse(LlmApiClient.shouldUseHttp1Fallback(2, IllegalStateException("HTTP 502"), freshConnection = false))
+        assertTrue(LlmApiClient.shouldUseHttp1Fallback(3, IllegalStateException("HTTP 502"), freshConnection = false))
+        assertTrue(LlmApiClient.shouldUseHttp1Fallback(2, null, freshConnection = true))
+
+        // [SCHEDULE_LIST] directive parsing & stripping
+        assertTrue(ToolProtocolParser.parseDirective("[SCHEDULE_LIST]") is ToolDirective.ScheduleList)
+        assertEquals("任务列表如下", ToolProtocolParser.stripAllDirectives("[SCHEDULE_LIST] 任务列表如下"))
+
+        // Job status summary formatting
+        val jobs = listOf(
+            ScheduledJob(
+                id = 1L,
+                name = "早间天气提醒",
+                groupId = "notif:1",
+                groupName = "测试群",
+                scheduleType = ScheduledJob.SCHEDULE_DAILY,
+                hour = 6,
+                minute = 0,
+                nextRunAt = 1_797_544_800_000L,
+                payload = "查询天气",
+                enabled = true,
+                approvalStatus = ScheduledJob.APPROVAL_APPROVED,
+                retryCount = 1,
+                lastRunAt = 1_797_458_449_000L,
+                lastResult = "待第1次补跑(06:05)：网络请求失败: connection closed"
+            ),
+            ScheduledJob(
+                id = 3L,
+                name = "晚间复盘",
+                groupId = "notif:1",
+                groupName = "测试群",
+                scheduleType = ScheduledJob.SCHEDULE_DAILY,
+                hour = 21,
+                minute = 0,
+                payload = "整理复盘",
+                enabled = false,
+                approvalStatus = ScheduledJob.APPROVAL_PENDING,
+                requestedBy = "群友A"
+            )
+        )
+        val summary = TodoAndToolsRepository.formatJobsSummary(jobs, "测试群")
+        assertTrue(summary.contains("#1 早间天气提醒"))
+        assertTrue(summary.contains("等待第1次补跑"))
+        assertTrue(summary.contains("connection closed"))
+        assertTrue(summary.contains("#3 晚间复盘"))
+        assertTrue(summary.contains("待机主确认"))
     }
 }

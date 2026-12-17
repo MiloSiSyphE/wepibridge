@@ -1047,6 +1047,12 @@ class WeChatNotificationService : NotificationListenerService() {
                 PromptAssembler.buildToolResultFollowUpMessage("todo_done", resultText)
             }
 
+            is ToolDirective.ScheduleList -> {
+                val summary = TodoAndToolsRepository.formatGroupJobsSummary(profile.groupId, profile.displayName)
+                LogRepository.info("查询本群定时任务状态 [${profile.displayName}]")
+                PromptAssembler.buildToolResultFollowUpMessage("schedule_list", summary)
+            }
+
             is ToolDirective.ScheduleOnce -> {
                 val targetMs = TodoAndToolsRepository.parseOnceDateTime(directive.dateTimeText)
                 if (targetMs != null && targetMs > System.currentTimeMillis() - 60_000L) {
@@ -1103,6 +1109,12 @@ class WeChatNotificationService : NotificationListenerService() {
                 val h = timeMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
                 val m = timeMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
                 if (h != null && m != null && h in 0..23 && m in 0..59) {
+                    val existingApproved = TodoAndToolsRepository.findMatchingApprovedJob(
+                        groupId = profile.groupId,
+                        scheduleType = ScheduledJob.SCHEDULE_DAILY,
+                        hour = h,
+                        minute = m
+                    )
                     val needsOwnerConfirm = config.requireOwnerConfirmForScheduledJobs
                     val saved = TodoAndToolsRepository.saveJob(
                         ScheduledJob(
@@ -1123,7 +1135,7 @@ class WeChatNotificationService : NotificationListenerService() {
                         LogRepository.info(
                             "新建待确认每日定时任务 [${profile.displayName}] #${saved.id} -> ${saved.formatScheduleLabel()}（发起人=${sender.ifBlank { "群友" }}，等待机主引用确认）"
                         )
-                        val card = buildPendingJobConfirmationCard(saved, sender, config.ownerNames())
+                        val card = buildPendingJobConfirmationCard(saved, sender, config.ownerNames(), existingApproved)
                         return LlmExchangeResult(
                             finalRawReply = card,
                             finalUsage = hop1Reply.usage,
@@ -1153,6 +1165,13 @@ class WeChatNotificationService : NotificationListenerService() {
                 val h = timeMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
                 val m = timeMatch?.groupValues?.getOrNull(2)?.toIntOrNull()
                 if (h != null && m != null && h in 0..23 && m in 0..59) {
+                    val existingApproved = TodoAndToolsRepository.findMatchingApprovedJob(
+                        groupId = profile.groupId,
+                        scheduleType = ScheduledJob.SCHEDULE_WEEKLY,
+                        hour = h,
+                        minute = m,
+                        daysOfWeek = directive.daysOfWeek
+                    )
                     val needsOwnerConfirm = config.requireOwnerConfirmForScheduledJobs
                     val saved = TodoAndToolsRepository.saveJob(
                         ScheduledJob(
@@ -1174,7 +1193,7 @@ class WeChatNotificationService : NotificationListenerService() {
                         LogRepository.info(
                             "新建待确认每周定时任务 [${profile.displayName}] #${saved.id} -> ${saved.formatScheduleLabel()}（发起人=${sender.ifBlank { "群友" }}，等待机主引用确认）"
                         )
-                        val card = buildPendingJobConfirmationCard(saved, sender, config.ownerNames())
+                        val card = buildPendingJobConfirmationCard(saved, sender, config.ownerNames(), existingApproved)
                         return LlmExchangeResult(
                             finalRawReply = card,
                             finalUsage = hop1Reply.usage,
@@ -1259,7 +1278,8 @@ class WeChatNotificationService : NotificationListenerService() {
     private fun buildPendingJobConfirmationCard(
         job: ScheduledJob,
         requester: String,
-        ownerNames: List<String>
+        ownerNames: List<String>,
+        existingDuplicate: ScheduledJob? = null
     ): String {
         val requesterLabel = requester.trim().ifEmpty { "群成员" }
         return buildString {
@@ -1267,7 +1287,15 @@ class WeChatNotificationService : NotificationListenerService() {
             append("• 任务：").append(job.name).append('\n')
             append("• 频率：").append(job.formatScheduleLabel()).append('\n')
             append("• 内容：").append(job.payload).append('\n')
-            append("• 发起人：").append(requesterLabel).append("\n\n")
+            append("• 发起人：").append(requesterLabel)
+            if (existingDuplicate != null) {
+                append("\n• 重复提示：本群已存在同时间生效任务 #").append(existingDuplicate.id)
+                    .append("「").append(existingDuplicate.name).append("」")
+                if (existingDuplicate.lastResult.isNotBlank()) {
+                    append("（上次记录：").append(existingDuplicate.lastResult.take(80)).append("）")
+                }
+            }
+            append("\n\n")
             if (ownerNames.isNotEmpty()) {
                 append("当前任务尚未生效。请机主（")
                     .append(ownerNames.joinToString("/"))

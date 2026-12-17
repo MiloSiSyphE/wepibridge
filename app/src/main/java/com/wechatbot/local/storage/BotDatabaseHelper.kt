@@ -127,6 +127,14 @@ class BotDatabaseHelper(context: Context) :
                 "TEXT NOT NULL DEFAULT ''"
             )
         }
+        if (oldVersion < 6) {
+            addColumnIfMissing(
+                db,
+                TABLE_SCHEDULED_JOBS,
+                "retry_count",
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+        }
     }
 
     private fun createSessionTables(db: SQLiteDatabase) {
@@ -190,6 +198,7 @@ class BotDatabaseHelper(context: Context) :
                 enabled INTEGER NOT NULL DEFAULT 1,
                 approval_status TEXT NOT NULL DEFAULT 'APPROVED',
                 requested_by TEXT NOT NULL DEFAULT '',
+                retry_count INTEGER NOT NULL DEFAULT 0,
                 last_run_at INTEGER NOT NULL DEFAULT 0,
                 last_result TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
@@ -258,7 +267,7 @@ class BotDatabaseHelper(context: Context) :
 
     companion object {
         private const val DATABASE_NAME = "wechatbot_memory.db"
-        private const val DATABASE_VERSION = 5
+        private const val DATABASE_VERSION = 6
 
         const val TABLE_GROUP_PROFILES = "group_profiles"
         const val TABLE_AMBIENT_MESSAGES = "ambient_messages"

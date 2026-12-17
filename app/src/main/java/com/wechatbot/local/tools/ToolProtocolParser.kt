@@ -11,6 +11,7 @@ sealed class ToolDirective {
     data class TodoAdd(val content: String, val dueText: String = "") : ToolDirective()
     data object TodoList : ToolDirective()
     data class TodoDone(val target: String) : ToolDirective()
+    data object ScheduleList : ToolDirective()
     data class ScheduleOnce(val dateTimeText: String, val reminderText: String) : ToolDirective()
     data class ScheduleDaily(val timeText: String, val name: String, val prompt: String) : ToolDirective()
     data class ScheduleWeekly(
@@ -30,13 +31,14 @@ object ToolProtocolParser {
     private val todoAddRegex = Regex("""\[TODO_ADD\s*[:：]\s*([^\]]+)\]""", RegexOption.IGNORE_CASE)
     private val todoListRegex = Regex("""\[TODO_LIST\]""", RegexOption.IGNORE_CASE)
     private val todoDoneRegex = Regex("""\[TODO_DONE\s*[:：]\s*([^\]]+)\]""", RegexOption.IGNORE_CASE)
+    private val scheduleListRegex = Regex("""\[SCHEDULE_LIST\]""", RegexOption.IGNORE_CASE)
     private val scheduleOnceRegex = Regex("""\[SCHEDULE_ONCE\s*[:：]\s*([^\]]+)\]""", RegexOption.IGNORE_CASE)
     private val scheduleDailyRegex = Regex("""\[SCHEDULE_DAILY\s*[:：]\s*([^\]]+)\]""", RegexOption.IGNORE_CASE)
     private val scheduleWeeklyRegex = Regex("""\[SCHEDULE_WEEKLY\s*[:：]\s*([^\]]+)\]""", RegexOption.IGNORE_CASE)
     private val callWebhookRegex = Regex("""\[CALL_WEBHOOK\s*[:：]\s*([\s\S]+?)\]""", RegexOption.IGNORE_CASE)
 
     private val allToolTagRegex = Regex(
-        """\[(?:FETCH_WIKI|WEB_SEARCH|FETCH_URL|SEND_EMAIL|TODO_ADD|TODO_DONE|SCHEDULE_ONCE|SCHEDULE_DAILY|SCHEDULE_WEEKLY|CALL_WEBHOOK)\s*[:：][\s\S]*?\]|\[TODO_LIST\]""",
+        """\[(?:FETCH_WIKI|WEB_SEARCH|FETCH_URL|SEND_EMAIL|TODO_ADD|TODO_DONE|SCHEDULE_ONCE|SCHEDULE_DAILY|SCHEDULE_WEEKLY|CALL_WEBHOOK)\s*[:：][\s\S]*?\]|\[(?:TODO_LIST|SCHEDULE_LIST)\]""",
         RegexOption.IGNORE_CASE
     )
 
@@ -95,6 +97,10 @@ object ToolProtocolParser {
         findRealInvocation(trimmed, todoDoneRegex)?.let { m ->
             val target = m.groupValues[1].trim()
             if (target.isNotEmpty()) return ToolDirective.TodoDone(target)
+        }
+
+        findRealInvocation(trimmed, scheduleListRegex, requireShortOutside = true)?.let {
+            return ToolDirective.ScheduleList
         }
 
         findRealInvocation(trimmed, scheduleOnceRegex)?.let { m ->

@@ -94,6 +94,7 @@ object TodoAndToolsRepository {
             val cv = ContentValues().apply {
                 put("approval_status", ScheduledJob.APPROVAL_APPROVED)
                 put("enabled", 1)
+                put("retry_count", 0)
                 put("next_run_at", nextRun)
             }
             db.update(
@@ -249,6 +250,7 @@ object TodoAndToolsRepository {
                 put("enabled", if (enabled) 1 else 0)
                 if (enabled) {
                     put("approval_status", ScheduledJob.APPROVAL_APPROVED)
+                    put("retry_count", 0)
                 }
                 put("next_run_at", nextRun)
             }
@@ -285,6 +287,7 @@ object TodoAndToolsRepository {
             }
             val cv = ContentValues().apply {
                 put("enabled", if (nextEnabled) 1 else 0)
+                put("retry_count", 0)
                 put("next_run_at", nextRun)
                 put("last_run_at", nowMs)
                 put("last_result", resultSummary.trim().take(160))
@@ -297,6 +300,157 @@ object TodoAndToolsRepository {
             )
             refreshFlowsLocked(db)
         }
+    }
+
+    fun computeFailureRetryDelayMinutes(currentRetryCount: Int): Int? {
+        return RETRY_DELAY_MINUTES.getOrNull(currentRetryCount.coerceAtLeast(0))
+    }
+
+    /**
+     * Records a transient execution failure and schedules a delayed retry (+5m -> +15m -> +30m)
+     * instead of discarding today's run until tomorrow.
+     *
+     * @return retry timestamp (epoch ms) when a delayed retry is scheduled, or null when retries
+     *         are exhausted and the job has been advanced to its next regular schedule.
+     */
+    fun markJobFailedWithRetry(
+        jobId: Long,
+        errorSummary: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Long? {
+        synchronized(lock) {
+            val db = requireHelper().writableDatabase
+            val job = getJobLocked(db, jobId) ?: return null
+            val delayMin = computeFailureRetryDelayMinutes(job.retryCount)
+            val cleanErr = errorSummary.trim().take(110)
+
+            if (delayMin != null && job.enabled) {
+                val nextRetryCount = job.retryCount + 1
+                val retryAt = nowMs + delayMin * 60_000L
+                val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+                val statusMsg = "待第${nextRetryCount}次补跑(${fmt.format(java.util.Date(retryAt))})：$cleanErr"
+                val cv = ContentValues().apply {
+                    put("retry_count", nextRetryCount)
+                    put("next_run_at", retryAt)
+                    put("last_run_at", nowMs)
+                    put("last_result", statusMsg.take(160))
+                }
+                db.update(
+                    BotDatabaseHelper.TABLE_SCHEDULED_JOBS,
+                    cv,
+                    "id = ?",
+                    arrayOf(jobId.toString())
+                )
+                refreshFlowsLocked(db)
+                return retryAt
+            }
+
+            // Exhausted retries: advance to next normal cycle (or disable if ONCE).
+            val isOnce = job.scheduleType.equals(ScheduledJob.SCHEDULE_ONCE, ignoreCase = true)
+            val nextEnabled = !isOnce && job.enabled
+            val nextRun = if (nextEnabled) {
+                computeNextRunAt(
+                    scheduleType = job.scheduleType,
+                    hour = job.hour,
+                    minute = job.minute,
+                    daysOfWeek = job.daysOfWeek,
+                    nowMs = nowMs + 60_000L
+                )
+            } else {
+                0L
+            }
+            val cv = ContentValues().apply {
+                put("enabled", if (nextEnabled) 1 else 0)
+                put("retry_count", 0)
+                put("next_run_at", nextRun)
+                put("last_run_at", nowMs)
+                put("last_result", "补跑${RETRY_DELAY_MINUTES.size}次仍失败：$cleanErr".take(160))
+            }
+            db.update(
+                BotDatabaseHelper.TABLE_SCHEDULED_JOBS,
+                cv,
+                "id = ?",
+                arrayOf(jobId.toString())
+            )
+            refreshFlowsLocked(db)
+            return null
+        }
+    }
+
+    fun getJobsForGroup(groupId: String): List<ScheduledJob> {
+        synchronized(lock) {
+            val db = requireHelper().readableDatabase
+            val list = ArrayList<ScheduledJob>()
+            db.rawQuery(
+                """
+                SELECT $JOB_SELECT_COLUMNS
+                FROM ${BotDatabaseHelper.TABLE_SCHEDULED_JOBS}
+                WHERE group_id = ?
+                ORDER BY CASE WHEN approval_status = 'PENDING' THEN 0 ELSE 1 END ASC, enabled DESC, id ASC
+                """.trimIndent(),
+                arrayOf(groupId)
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(cursor.toScheduledJob())
+                }
+            }
+            return list
+        }
+    }
+
+    fun findMatchingApprovedJob(
+        groupId: String,
+        scheduleType: String,
+        hour: Int,
+        minute: Int,
+        daysOfWeek: String = ""
+    ): ScheduledJob? {
+        val normType = scheduleType.trim().uppercase(Locale.US)
+        val normDays = daysOfWeek.trim()
+        return getJobsForGroup(groupId).firstOrNull { job ->
+            !job.isPendingApproval() &&
+                job.enabled &&
+                job.scheduleType.equals(normType, ignoreCase = true) &&
+                job.hour == hour &&
+                job.minute == minute &&
+                job.daysOfWeek.trim() == normDays
+        }
+    }
+
+    fun formatGroupJobsSummary(groupId: String, groupName: String): String {
+        return formatJobsSummary(getJobsForGroup(groupId), groupName)
+    }
+
+    fun formatJobsSummary(jobs: List<ScheduledJob>, groupName: String): String {
+        if (jobs.isEmpty()) {
+            return "群「$groupName」当前没有任何已配置或待确认的定时任务。"
+        }
+        val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+        return buildString {
+            append("【").append(groupName).append("】定时任务列表（共 ").append(jobs.size).append(" 项）：\n")
+            for (job in jobs) {
+                val stateTag = when {
+                    job.isPendingApproval() -> "待机主确认"
+                    job.enabled && job.retryCount > 0 -> "已生效（等待第${job.retryCount}次补跑）"
+                    job.enabled -> "已生效"
+                    else -> "已停用"
+                }
+                append("• #").append(job.id).append(" ").append(job.name)
+                    .append("（").append(job.formatScheduleLabel()).append(" · ").append(stateTag).append("）")
+                if (job.enabled && !job.isPendingApproval() && job.nextRunAt > 0L) {
+                    append("\n  下次执行：").append(fmt.format(java.util.Date(job.nextRunAt)))
+                }
+                if (job.lastRunAt > 0L || job.lastResult.isNotBlank()) {
+                    val lastAt = if (job.lastRunAt > 0L) fmt.format(java.util.Date(job.lastRunAt)) else "未知"
+                    val lastRes = job.lastResult.ifBlank { "无记录" }
+                    append("\n  上次执行（").append(lastAt).append("）：").append(lastRes)
+                }
+                if (job.isPendingApproval() && job.requestedBy.isNotBlank()) {
+                    append("\n  发起人：").append(job.requestedBy).append("（等待机主引用回复「确认」）")
+                }
+                append('\n')
+            }
+        }.trim()
     }
 
     fun deleteJob(jobId: Long) {
@@ -709,9 +863,10 @@ object TodoAndToolsRepository {
             enabled = getInt(12) != 0,
             approvalStatus = getString(13).orEmpty().ifEmpty { ScheduledJob.APPROVAL_APPROVED },
             requestedBy = getString(14).orEmpty(),
-            lastRunAt = getLong(15),
-            lastResult = getString(16).orEmpty(),
-            createdAt = getLong(17)
+            retryCount = getInt(15),
+            lastRunAt = getLong(16),
+            lastResult = getString(17).orEmpty(),
+            createdAt = getLong(18)
         )
     }
 
@@ -731,14 +886,17 @@ object TodoAndToolsRepository {
             put("enabled", if (enabled) 1 else 0)
             put("approval_status", approvalStatus)
             put("requested_by", requestedBy)
+            put("retry_count", retryCount)
             put("last_run_at", lastRunAt)
             put("last_result", lastResult)
             put("created_at", createdAt)
         }
     }
 
+    private val RETRY_DELAY_MINUTES = listOf(5, 15, 30)
+
     private const val JOB_SELECT_COLUMNS =
         "id, name, group_id, group_name, schedule_type, hour, minute, days_of_week, " +
             "next_run_at, action_type, payload, also_send_email_to, enabled, " +
-            "approval_status, requested_by, last_run_at, last_result, created_at"
+            "approval_status, requested_by, retry_count, last_run_at, last_result, created_at"
 }

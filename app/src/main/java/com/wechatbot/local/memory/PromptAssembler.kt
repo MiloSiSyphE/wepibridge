@@ -46,7 +46,7 @@ object PromptAssembler {
             globalConfig.emailConfig.isConfigured().toString(),
             globalConfig.requireOwnerConfirmForScheduledJobs.toString(),
             webhookSig,
-            "tools_v2",
+            "tools_v3",
             dateIso
         ).joinToString("|")
     }
@@ -102,6 +102,7 @@ object PromptAssembler {
         }
         sb.append("- 群待办管理：[TODO_ADD:事项内容|截止时间可留空]、[TODO_LIST]、[TODO_DONE:序号或关键词]\n")
         sb.append("- 定时提醒/日报：[SCHEDULE_ONCE:YYYY-MM-DD HH:mm|提醒内容]、[SCHEDULE_DAILY:HH:mm|任务名|执行提示词]、[SCHEDULE_WEEKLY:1,3,5|HH:mm|任务名|执行提示词]\n")
+        sb.append("- 查询本群定时任务状态与上次执行/失败记录（群友追问定时任务是否生效或为何未触发时必须先调用）：[SCHEDULE_LIST]\n")
         if (globalConfig.emailConfig.isConfigured()) {
             val defaultToHint = globalConfig.emailConfig.defaultRecipient.takeIf { it.isNotBlank() }
                 ?.let { "留空默认发给 $it" } ?: "必填收件邮箱"

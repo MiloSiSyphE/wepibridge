@@ -39,8 +39,10 @@
   - 支持模型按需自主触发 `[WEB_SEARCH:关键词]` 二跳调研，以及群友显式发送 `@触发词 搜一下 xxx` / `联网查 xxx` 零额外轮次预搜索。
 
 ### 5. 纯单机内置工具引擎与机主审批门控（v1.2.0）
-- **定时任务与主动推群（SQLite v5 + `AlarmManager` + 前台看门狗双保险）**：
+- **定时任务与主动推群（SQLite v6 + `AlarmManager` + 前台服务与 WakeLock 托管）**：
   - 支持 **每日（DAILY）/ 每周（WEEKLY）/ 单次（ONCE）** 调度，支持 **AI 调研生成（自带联网搜索）/ 纯文本提醒 / 群待办播报** 三种动作，并支持同步抄送邮箱。
+  - **断连自愈与延迟补跑**：定时任务强制清理陈旧连接并在 `connection closed` 等网络异常时自动切换 HTTP/1.1 重连；若依然失败，自动按 **+5 分钟 → +15 分钟 → +30 分钟** 延迟补跑（最多 3 次），不再直接顺延至次日。
+  - **群内查状态与防重**：支持 `[SCHEDULE_LIST]` 查询本群全部已生效/待确认定时任务及上次执行或失败记录，重复建同时间任务时自动提示。
   - 与被动回复共用 `GlobalReplyCoordinator` 全局单消费者队列，定时主动推群与实时 `@` 绝不冲突。
   - **机主引用确认门控（Owner Gate）**：群内通过 `@` 触发创建定时任务时，先以「待机主确认」草稿落库（不提前触发），需机主（在「配置 → 触发与联网」配置微信昵称）引用确认卡片回复「确认」后正式挂起生效，回复「取消」驳回，拦截非机主越权确认；亦可在 App「工具 → 定时任务」一键批准挂起。
 - **原生发邮件工具**：基于系统原生 `SSLSocketFactory` 实现完整 UTF-8 Base64 MIME 发信（适配 QQ 邮箱 / 163 / Gmail / 企业邮箱 SMTP SSL 465 & STARTTLS 587），同时支持 Resend HTTPS API，内置一键发测试邮件。
@@ -130,7 +132,7 @@
 前往本仓库的 **Releases** 页面下载最新 `wepibridge-v*.apk`，通过 USB `adb` 安装（推荐使用 `adb install`，可避免 Android 13+ 侧载“受限设置”拦截）：
 
 ```bash
-adb install -r wepibridge-v1.2.0-debug.apk
+adb install -r wepibridge-v1.2.1-debug.apk
 ```
 
 ### 方式二：本地源码构建（macOS / Linux）
@@ -150,7 +152,7 @@ mkdir -p "$ANDROID_HOME"
 yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses
 sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-# 运行全部单元测试（61 个用例）并编译 Debug APK
+# 运行全部单元测试（62 个用例）并编译 Debug APK
 ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
 # 安装到已连接的 Android 设备

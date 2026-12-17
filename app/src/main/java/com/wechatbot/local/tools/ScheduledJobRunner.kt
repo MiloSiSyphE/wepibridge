@@ -1,6 +1,7 @@
 package com.wechatbot.local.tools
 
 import android.content.Context
+import android.os.PowerManager
 import com.wechatbot.local.config.BotConfig
 import com.wechatbot.local.config.ConfigRepository
 import com.wechatbot.local.llm.LlmApiClient
@@ -32,10 +33,15 @@ object ScheduledJobRunner {
         val dueJobs = TodoAndToolsRepository.getDueJobs()
         if (dueJobs.isEmpty()) return@withContext
 
-        for (job in dueJobs) {
-            executeSingleJob(appContext, job, updateSchedule = true)
+        val wakeLock = acquireWakeLockSafely(appContext, timeoutMs = 240_000L)
+        try {
+            for (job in dueJobs) {
+                executeSingleJob(appContext, job, updateSchedule = true)
+            }
+            ScheduledJobScheduler.scheduleNextAlarm(appContext)
+        } finally {
+            releaseWakeLockSafely(wakeLock)
         }
-        ScheduledJobScheduler.scheduleNextAlarm(appContext)
     }
 
     suspend fun runJobNow(context: Context, jobId: Long): Result<String> = withContext(Dispatchers.IO) {
@@ -71,9 +77,16 @@ object ScheduledJobRunner {
                     val llmResult = runScheduledLlmTask(config, job)
                     llmResult.getOrElse { err ->
                         val msg = "定时任务生成失败：${err.message ?: err.javaClass.simpleName}"
-                        LogRepository.error("[$job.name] $msg")
+                        LogRepository.error("[${job.name}] $msg")
                         if (updateSchedule) {
-                            TodoAndToolsRepository.markJobExecuted(job.id, msg)
+                            val retryAt = TodoAndToolsRepository.markJobFailedWithRetry(job.id, msg)
+                            if (retryAt != null) {
+                                val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+                                LogRepository.info(
+                                    "[${job.name}] 已自动安排延迟补跑（${fmt.format(Date(retryAt))}）"
+                                )
+                            }
+                            ScheduledJobScheduler.scheduleNextAlarm(context)
                         }
                         return Result.failure(err)
                     }
@@ -82,6 +95,8 @@ object ScheduledJobRunner {
 
             val finalMessage = PlainTextFormatter.cleanForWeChat(generatedText).take(1750)
             val statusNotes = ArrayList<String>(2)
+            var deliveredAny = false
+            var lastDeliveryError: String? = null
 
             // 1. Proactively send to target WeChat group via shared single-screen ReplyDispatchQueue.
             if (job.groupName.isNotBlank()) {
@@ -111,10 +126,12 @@ object ScheduledJobRunner {
                 )
                 val outcome = GlobalReplyCoordinator.dispatchQueue.submitAndAwait(replyJob)
                 outcome.result.onSuccess {
+                    deliveredAny = true
                     statusNotes.add("群推送成功")
                     LogRepository.success("定时任务 [${job.name}] 已发送到群 [${job.groupName}]")
                 }.onFailure { err ->
                     val reason = err.message ?: err.javaClass.simpleName
+                    lastDeliveryError = "群推送失败($reason)"
                     statusNotes.add("群推送失败($reason)")
                     LogRepository.error("定时任务 [${job.name}] 发送到群 [${job.groupName}] 失败: $reason")
                 }
@@ -129,10 +146,12 @@ object ScheduledJobRunner {
                     bodyText = finalMessage
                 )
                 emailRes.onSuccess {
+                    deliveredAny = true
                     statusNotes.add("邮件已发")
                     LogRepository.success("定时任务 [${job.name}] $it")
                 }.onFailure { err ->
                     val reason = err.message ?: err.javaClass.simpleName
+                    if (lastDeliveryError == null) lastDeliveryError = "邮件失败($reason)"
                     statusNotes.add("邮件失败($reason)")
                     LogRepository.error("定时任务 [${job.name}] 邮件发送失败: $reason")
                 }
@@ -140,9 +159,22 @@ object ScheduledJobRunner {
 
             val summary = statusNotes.joinToString(" / ").ifEmpty { "已完成" }
             if (updateSchedule) {
-                TodoAndToolsRepository.markJobExecuted(job.id, summary)
+                if (!deliveredAny && lastDeliveryError != null) {
+                    val retryAt = TodoAndToolsRepository.markJobFailedWithRetry(job.id, summary)
+                    if (retryAt != null) {
+                        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+                        LogRepository.info("[${job.name}] 投递失败，已安排延迟补跑（${fmt.format(Date(retryAt))}）")
+                    }
+                    ScheduledJobScheduler.scheduleNextAlarm(context)
+                } else {
+                    TodoAndToolsRepository.markJobExecuted(job.id, summary)
+                }
             }
-            return Result.success(summary)
+            return if (!deliveredAny && lastDeliveryError != null) {
+                Result.failure(IllegalStateException(summary))
+            } else {
+                Result.success(summary)
+            }
         } finally {
             runningJobIds.remove(job.id)
         }
@@ -182,7 +214,11 @@ object ScheduledJobRunner {
         val hop1 = LlmApiClient.chatCompletion(
             config = effectiveConfig,
             history = emptyList(),
-            userPrompt = job.payload
+            userPrompt = job.payload,
+            freshConnection = true,
+            onRetry = { attempt, maxAttempts, reason ->
+                LogRepository.info("定时任务 [${job.name}] 请求大模型波动（$reason），正在第 $attempt/$maxAttempts 次重连重试...")
+            }
         ).getOrElse { return Result.failure(it) }
 
         val directive = ToolProtocolParser.parseDirective(hop1)
@@ -199,7 +235,15 @@ object ScheduledJobRunner {
                     ChatMessage("user", job.payload),
                     ChatMessage("assistant", hop1)
                 )
-                LlmApiClient.chatCompletion(effectiveConfig, history, hop2Prompt).getOrElse { hop1 }
+                LlmApiClient.chatCompletion(
+                    config = effectiveConfig,
+                    history = history,
+                    userPrompt = hop2Prompt,
+                    freshConnection = true,
+                    onRetry = { attempt, maxAttempts, reason ->
+                        LogRepository.info("定时任务 [${job.name}] 综合结果波动（$reason），正在第 $attempt/$maxAttempts 次重连重试...")
+                    }
+                ).getOrElse { return Result.failure(it) }
             } else {
                 hop1
             }
@@ -216,7 +260,15 @@ object ScheduledJobRunner {
                     ChatMessage("user", job.payload),
                     ChatMessage("assistant", hop1)
                 )
-                LlmApiClient.chatCompletion(effectiveConfig, history, hop2Prompt).getOrElse { hop1 }
+                LlmApiClient.chatCompletion(
+                    config = effectiveConfig,
+                    history = history,
+                    userPrompt = hop2Prompt,
+                    freshConnection = true,
+                    onRetry = { attempt, maxAttempts, reason ->
+                        LogRepository.info("定时任务 [${job.name}] 网页汇总波动（$reason），正在第 $attempt/$maxAttempts 次重连重试...")
+                    }
+                ).getOrElse { return Result.failure(it) }
             } else {
                 hop1
             }
@@ -226,5 +278,26 @@ object ScheduledJobRunner {
 
         val cleaned = ToolProtocolParser.stripAllDirectives(finalRaw)
         return Result.success(cleaned.ifBlank { "定时任务执行完成，但未生成有效文本。" })
+    }
+
+    private fun acquireWakeLockSafely(context: Context, timeoutMs: Long): PowerManager.WakeLock? {
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WePiBridge:ScheduledJobRunner").apply {
+                setReferenceCounted(false)
+                acquire(timeoutMs)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun releaseWakeLockSafely(wakeLock: PowerManager.WakeLock?) {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock.release()
+            }
+        } catch (_: Exception) {
+        }
     }
 }

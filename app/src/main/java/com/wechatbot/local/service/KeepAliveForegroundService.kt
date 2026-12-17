@@ -74,6 +74,11 @@ class KeepAliveForegroundService : Service() {
             LogRepository.info("前台保活服务已启动（含 5 分钟自愈看门狗）")
         }
         startWatchdogAndStatusObserver()
+        if (intent?.action == ACTION_RUN_SCHEDULED_JOBS) {
+            serviceScope.launch {
+                ScheduledJobRunner.runDueJobs(applicationContext)
+            }
+        }
         return START_STICKY
     }
 
@@ -195,6 +200,7 @@ class KeepAliveForegroundService : Service() {
         private const val SCHEDULER_TICK_MS = 60 * 1000L
         private const val ACTION_START = "com.wechatbot.local.action.START_KEEP_ALIVE"
         private const val ACTION_STOP = "com.wechatbot.local.action.STOP_KEEP_ALIVE"
+        private const val ACTION_RUN_SCHEDULED_JOBS = "com.wechatbot.local.action.SERVICE_RUN_SCHEDULED_JOBS"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -208,6 +214,23 @@ class KeepAliveForegroundService : Service() {
                 ContextCompat.startForegroundService(appContext, intent)
             } catch (e: Exception) {
                 LogRepository.error("启动前台保活服务受限: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+
+        fun triggerScheduledJobs(context: Context): Boolean {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, KeepAliveForegroundService::class.java).apply {
+                action = ACTION_RUN_SCHEDULED_JOBS
+            }
+            return try {
+                if (_isRunning.value) {
+                    appContext.startService(intent)
+                } else {
+                    ContextCompat.startForegroundService(appContext, intent)
+                }
+                true
+            } catch (_: Exception) {
+                false
             }
         }
 
