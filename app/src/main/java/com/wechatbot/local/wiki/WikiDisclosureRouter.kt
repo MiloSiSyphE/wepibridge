@@ -20,7 +20,8 @@ object WikiDisclosureRouter {
     )
 
     private val architectureCues = listOf(
-        "怎么实现", "工作原理", "架构", "技术栈", "怎么跑的", "怎么运行", "怎么做到", "怎么回复的",
+        "怎么实现", "工作原理", "原理", "架构", "技术栈", "接入方案", "实现方案", "接入", "方案",
+        "怎么跑的", "怎么运行", "怎么做到", "怎么回复的",
         "pixel", "无障碍", "accessibility", "remoteinput", "通知监听", "项目规格", "开源", "源码", "hook", "root"
     )
 

@@ -1296,12 +1296,21 @@ class WeChatAccessibilityService : AccessibilityService() {
                     ?: return@withLock Result.failure(
                         IllegalStateException("无障碍回复兜底服务未连接，请先在系统设置中开启")
                     )
-                service.executeReplyWithRetry(
+                val primaryResult = service.executeReplyWithRetry(
                     groupName = groupName,
                     contentIntent = contentIntent,
                     fallbackIntentProvider = fallbackIntentProvider,
                     replyText = replyText
                 )
+                if (primaryResult.isSuccess) return@withLock primaryResult
+                val cause = primaryResult.exceptionOrNull()
+                if (cause?.cause is PendingIntent.CanceledException ||
+                    cause?.message?.contains("Intent 已失效") == true
+                ) {
+                    LogRepository.info("[$groupName] 通知 Intent 已失效，改用微信搜索进群模式兜底发送")
+                    return@withLock service.executeProactiveSearchAndSend(groupName, replyText)
+                }
+                primaryResult
             }
         }
 

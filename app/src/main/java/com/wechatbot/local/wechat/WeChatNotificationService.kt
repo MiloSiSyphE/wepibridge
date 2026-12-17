@@ -8,9 +8,13 @@ import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import com.wechatbot.local.config.BotConfig
 import com.wechatbot.local.config.ConfigRepository
+import com.wechatbot.local.llm.FastGateDecision
+import com.wechatbot.local.llm.InitialRouteLane
 import com.wechatbot.local.llm.LlmApiClient
 import com.wechatbot.local.llm.LlmUsage
+import com.wechatbot.local.llm.ModelOrchestrator
 import com.wechatbot.local.log.LogRepository
+import com.wechatbot.local.memory.AmbientMessage
 import com.wechatbot.local.memory.AssembledSessionTurn
 import com.wechatbot.local.memory.ChatMessage
 import com.wechatbot.local.memory.MemoryProfileRepository
@@ -35,19 +39,25 @@ import com.wechatbot.local.tools.WebhookClient
 import com.wechatbot.local.wiki.WikiDisclosureRouter
 import com.wechatbot.local.wiki.WikiRepository
 import com.wechatbot.local.wiki.WikiRuntimeContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.random.Random
 
@@ -761,19 +771,9 @@ class WeChatNotificationService : NotificationListenerService() {
         )
         val preDisclosedDocs = preDocIds.mapNotNull { WikiRepository.renderDoc(it, runtime) }
 
-        // Optional Zero-RTT pre-fetch for explicit Web Search ("搜一下 xxx") or URL Summary ("总结 https://...").
-        val explicitSearchQuery = if (config.webSearchEnabled) {
-            WikiDisclosureRouter.detectExplicitWebSearchQuery(cleanPrompt, quotedContent)
-        } else {
-            null
-        }
-        val preSearchBlock = if (explicitSearchQuery != null) {
-            performWebSearch(profile.displayName, explicitSearchQuery, config.searchApiKey)
-        } else {
-            null
-        }
-
-        val autoUrl = if (config.urlFetchEnabled && explicitSearchQuery == null) {
+        // Optional Zero-RTT pre-fetch for explicit URL Summary ("总结 https://...").
+        // Web search is now handled natively on the model/server side via web_search_options (no local RSS hop).
+        val autoUrl = if (config.urlFetchEnabled) {
             ToolProtocolParser.detectAutoUrlToFetch(cleanPrompt, quotedContent)
         } else {
             null
@@ -810,14 +810,144 @@ class WeChatNotificationService : NotificationListenerService() {
             quotedContent = quotedContent,
             isQuoteReply = isQuoteReply,
             isBareMention = isBareMention,
-            preSearchBlock = preSearchBlock,
+            preSearchBlock = null,
             preUrlBlock = preUrlBlock,
             toolHintBlock = toolHintBlock
         )
 
+        val turnStartMs = System.currentTimeMillis()
+        val fastModel = config.fastModelName.trim()
+        val smartRoutingActive = config.isSmartRoutingActive(effectiveModel)
+        val deepAckActive = config.isDeepHoldingAckActive(effectiveModel) &&
+            (replyChannel is ReplyChannel.AccessibilityFallback || WeChatAccessibilityService.isConnected.value)
+
+        var preGeneratedAck: String? = null
+        if (smartRoutingActive) {
+            val initialLane = ModelOrchestrator.decideInitialLane(
+                prompt = cleanPrompt,
+                quotedContent = quotedContent,
+                preDisclosedDocIds = preDocIds,
+                hasAutoUrl = autoUrl != null,
+                isScheduleIntent = isScheduleIntent
+            )
+            if (initialLane == InitialRouteLane.TRY_FAST_GATE) {
+                LogRepository.info(
+                    "轻重编排 [${profile.displayName}] 尝试快模分流 model=$fastModel（主模型=$effectiveModel）"
+                )
+                val fastGateStartMs = System.currentTimeMillis()
+                val fastConfig = config.copy(
+                    modelName = fastModel,
+                    systemPrompt = ModelOrchestrator.buildFastGateSystemPrompt(profile.displayName, todayIso)
+                )
+                val fastUserMsg = buildFastGateUserMessage(
+                    ambientTail = ambientDelta.takeLast(4),
+                    sender = sender,
+                    cleanPrompt = cleanPrompt,
+                    quotedContent = quotedContent,
+                    isQuoteReply = isQuoteReply,
+                    isBareMention = isBareMention,
+                    hasRecentContext = ambientDelta.isNotEmpty() || acquired.historyMessages.isNotEmpty()
+                )
+                val fastResult = groupCoordinator.withLlmPermit {
+                    withTimeoutOrNull(FAST_GATE_TIMEOUT_MS) {
+                        LlmApiClient.chatCompletionWithUsage(
+                            config = fastConfig,
+                            history = acquired.historyMessages.takeLast(4),
+                            userPrompt = fastUserMsg,
+                            enableServerWebSearch = false,
+                            maxAttempts = 2
+                        )
+                    }
+                }
+                val fastElapsedSec = String.format(
+                    Locale.US,
+                    "%.1f",
+                    (System.currentTimeMillis() - fastGateStartMs) / 1000.0
+                )
+                when {
+                    fastResult == null -> {
+                        LogRepository.info(
+                            "轻重编排 [${profile.displayName}] 快模超时(${fastElapsedSec}s)，降级交由主模型 $effectiveModel"
+                        )
+                    }
+
+                    fastResult.isFailure -> {
+                        val errMsg = fastResult.exceptionOrNull()?.message ?: "快模异常"
+                        LogRepository.info(
+                            "轻重编排 [${profile.displayName}] 快模失败($errMsg)，降级交由主模型 $effectiveModel"
+                        )
+                    }
+
+                    else -> {
+                        val fastReply = fastResult.getOrThrow()
+                        when (val decision = ModelOrchestrator.parseFastGateOutput(fastReply.content)) {
+                            is FastGateDecision.DirectReply -> {
+                                val fastReplyText = sanitizeReplyLength(decision.replyText, profile.maxReplyChars)
+                                val usageText = fastReply.usage.formatLogSummary()
+                                val usageNote = if (usageText.isNotEmpty()) " · $usageText" else ""
+                                LogRepository.info(
+                                    "轻重编排 [${profile.displayName}] 快模($fastModel)直出秒回（${fastElapsedSec}s$usageNote）"
+                                )
+                                val storedUserText = buildStoredUserTurnText(
+                                    cleanPrompt = cleanPrompt,
+                                    quotedContent = quotedContent,
+                                    isQuoteReply = isQuoteReply,
+                                    isBareMention = isBareMention
+                                )
+                                val newLastAmbientId = ambientDelta.lastOrNull()?.id ?: session.lastAmbientId
+                                val fastVerbatim = listOf(
+                                    ChatMessage(role = "user", content = assembled.currentUserMessage),
+                                    ChatMessage(role = "assistant", content = fastReplyText)
+                                )
+                                val (updatedProfile, updatedSession) = MemoryProfileRepository.recordSessionRound(
+                                    sessionId = session.sessionId,
+                                    groupId = profile.groupId,
+                                    sender = sender,
+                                    storedUserText = storedUserText,
+                                    assistantText = fastReplyText,
+                                    verbatimTurnMessages = fastVerbatim,
+                                    newlyDisclosedDocs = emptySet(),
+                                    newLastAmbientId = newLastAmbientId,
+                                    actualTotalTokens = 0,
+                                    maxRounds = sessionMaxRounds
+                                )
+                                val sentOk = sendViaDispatchQueue(
+                                    groupId = profile.groupId,
+                                    groupName = profile.displayName,
+                                    replyChannel = replyChannel,
+                                    replyText = fastReplyText,
+                                    customHumanDelayMs = Random.nextLong(FAST_DELAY_MIN_MS, FAST_DELAY_MAX_MS)
+                                )
+                                if (sentOk && updatedProfile != null) {
+                                    maybeCompactOrSummarizeAfterTurn(
+                                        updatedProfile = updatedProfile,
+                                        updatedSession = updatedSession,
+                                        sessionMaxTokens = sessionMaxTokens,
+                                        sessionMaxRounds = sessionMaxRounds
+                                    )
+                                }
+                                return
+                            }
+
+                            is FastGateDecision.EscalateToDeep -> {
+                                preGeneratedAck = decision.holdingAckText
+                                LogRepository.info(
+                                    "轻重编排 [${profile.displayName}] 快模($fastModel)判定升级深度(${fastElapsedSec}s) -> 主模型 $effectiveModel"
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                LogRepository.info(
+                    "轻重编排 [${profile.displayName}] 命中深度直通 -> 主模型 $effectiveModel（快模=$fastModel 待命安抚）"
+                )
+            }
+        }
+
         val discloseLabel = buildList {
             if (preDocIds.isNotEmpty()) add("Wiki:${preDocIds.joinToString(",")}")
-            if (explicitSearchQuery != null) add("预搜索")
+            if (config.webSearchEnabled) add("模型侧联网")
             if (autoUrl != null) add("预抓网页")
             if (isScheduleIntent) add("定时工具提示")
         }.takeIf { it.isNotEmpty() }?.joinToString("+") ?: "仅L0"
@@ -827,23 +957,99 @@ class WeChatNotificationService : NotificationListenerService() {
             "请求大模型 [${profile.displayName}] Session#e${session.epoch}(第${session.turnCount + 1}轮 · $budgetLabel) model=$effectiveModel（旁听增量:${ambientDelta.size}条 / 披露:$discloseLabel）"
         )
 
+        val deepStartMs = System.currentTimeMillis()
         val effectiveConfig = config.copy(
             modelName = effectiveModel,
             systemPrompt = assembled.systemPrompt
         )
 
-        // Stage 1 LLM concurrency gate: release permit BEFORE entering global ReplyDispatchQueue.
-        val llmExchange = groupCoordinator.withLlmPermit {
-            executeLlmExchangeWithToolHop(
-                config = config,
-                profile = profile,
-                sender = sender,
-                effectiveConfig = effectiveConfig,
-                assembled = assembled,
-                preDocIds = preDocIds,
-                runtime = runtime
+        // Stage 1 LLM concurrency gate + optional Smart 5s Holding Ack Race.
+        val llmExchange = coroutineScope {
+            val deepDeferred = async {
+                groupCoordinator.withLlmPermit {
+                    executeLlmExchangeWithToolHop(
+                        config = config,
+                        profile = profile,
+                        sender = sender,
+                        effectiveConfig = effectiveConfig,
+                        assembled = assembled,
+                        preDocIds = preDocIds,
+                        runtime = runtime
+                    )
+                }
+            }
+
+            val ackGate = AtomicBoolean(false)
+            val ackJob = if (deepAckActive) {
+                launch {
+                    try {
+                        val ackText = preGeneratedAck ?: generateDirectDeepHoldingAck(
+                            config = config,
+                            fastModel = fastModel,
+                            groupName = profile.displayName,
+                            sender = sender,
+                            cleanPrompt = cleanPrompt,
+                            quotedContent = quotedContent,
+                            isQuoteReply = isQuoteReply,
+                            isBareMention = isBareMention
+                        )
+                        val holdDeadlineMs = maxOf(
+                            turnStartMs + ModelOrchestrator.SMART_ACK_HOLD_MS,
+                            deepStartMs + MIN_ESCALATED_DEEP_HOLD_MS
+                        )
+                        while (!deepDeferred.isCompleted && System.currentTimeMillis() < holdDeadlineMs) {
+                            delay(150L)
+                        }
+                        if (!deepDeferred.isCompleted && ackGate.compareAndSet(false, true)) {
+                            val waitedSec = String.format(
+                                Locale.US,
+                                "%.1f",
+                                (System.currentTimeMillis() - turnStartMs) / 1000.0
+                            )
+                            LogRepository.info(
+                                "轻重编排 [${profile.displayName}] 深度任务已耗时 ${waitedSec}s，快模($fastModel)先发过渡安抚"
+                            )
+                            sendViaDispatchQueue(
+                                groupId = profile.groupId,
+                                groupName = profile.displayName,
+                                replyChannel = replyChannel,
+                                replyText = ackText,
+                                customHumanDelayMs = HOLDING_ACK_HUMAN_DELAY_MS,
+                                countAsFinalReply = false,
+                                logPrefix = "过渡安抚发送"
+                            )
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        LogRepository.info(
+                            "轻重编排 [${profile.displayName}] 过渡安抚跳过: ${e.message ?: e.javaClass.simpleName}"
+                        )
+                    }
+                }
+            } else {
+                null
+            }
+
+            val result = deepDeferred.await()
+            if (ackJob != null) {
+                if (ackGate.compareAndSet(false, true)) {
+                    ackJob.cancel()
+                } else {
+                    ackJob.join()
+                }
+            }
+            result
+        }
+        if (llmExchange == null) {
+            sendViaDispatchQueue(
+                profile.groupId,
+                profile.displayName,
+                replyChannel,
+                "刚才模型接口网络波动超时，麻烦稍后再 @ 我重试一下。"
             )
-        } ?: return
+            return
+        }
 
         val stripped = ToolProtocolParser.stripAllDirectives(llmExchange.finalRawReply)
         val plainWeChatText = PlainTextFormatter.cleanForWeChat(stripped)
@@ -887,31 +1093,112 @@ class WeChatNotificationService : NotificationListenerService() {
         val sentOk = sendViaDispatchQueue(profile.groupId, profile.displayName, replyChannel, replyText)
 
         if (sentOk && updatedProfile != null) {
-            val reachedTokenBudget = updatedSession != null &&
-                sessionMaxTokens > 0 &&
-                updatedSession.estimatedTokens >= sessionMaxTokens
-            val reachedRoundLimit = updatedSession != null &&
-                sessionMaxRounds > 0 &&
-                updatedSession.turnCount >= sessionMaxRounds
-
-            if (reachedTokenBudget || reachedRoundLimit) {
-                val reason = if (reachedTokenBudget) {
-                    "达到Token压缩上限(${TokenEstimator.formatCompact(updatedSession!!.estimatedTokens)}/${TokenEstimator.formatCompact(sessionMaxTokens)})"
-                } else {
-                    "达到单会话轮数上限(${updatedSession!!.turnCount}/$sessionMaxRounds)"
-                }
-                compactSessionInBackground(
-                    profile = updatedProfile,
-                    closingSessionId = updatedSession!!.sessionId,
-                    closeAfterCompaction = true,
-                    reason = reason
-                )
-            } else if (updatedProfile.longTermEnabled &&
-                updatedProfile.turnsSinceSummary >= MemorySummarizer.AUTO_SUMMARY_EVERY_ROUNDS
-            ) {
-                triggerAutoSummaryInBackground(updatedProfile)
-            }
+            maybeCompactOrSummarizeAfterTurn(
+                updatedProfile = updatedProfile,
+                updatedSession = updatedSession,
+                sessionMaxTokens = sessionMaxTokens,
+                sessionMaxRounds = sessionMaxRounds
+            )
         }
+    }
+
+    private fun maybeCompactOrSummarizeAfterTurn(
+        updatedProfile: GroupProfile,
+        updatedSession: com.wechatbot.local.memory.GroupSession?,
+        sessionMaxTokens: Int,
+        sessionMaxRounds: Int
+    ) {
+        val reachedTokenBudget = updatedSession != null &&
+            sessionMaxTokens > 0 &&
+            updatedSession.estimatedTokens >= sessionMaxTokens
+        val reachedRoundLimit = updatedSession != null &&
+            sessionMaxRounds > 0 &&
+            updatedSession.turnCount >= sessionMaxRounds
+
+        if (reachedTokenBudget || reachedRoundLimit) {
+            val reason = if (reachedTokenBudget) {
+                "达到Token压缩上限(${TokenEstimator.formatCompact(updatedSession!!.estimatedTokens)}/${TokenEstimator.formatCompact(sessionMaxTokens)})"
+            } else {
+                "达到单会话轮数上限(${updatedSession!!.turnCount}/$sessionMaxRounds)"
+            }
+            compactSessionInBackground(
+                profile = updatedProfile,
+                closingSessionId = updatedSession!!.sessionId,
+                closeAfterCompaction = true,
+                reason = reason
+            )
+        } else if (updatedProfile.longTermEnabled &&
+            updatedProfile.turnsSinceSummary >= MemorySummarizer.AUTO_SUMMARY_EVERY_ROUNDS
+        ) {
+            triggerAutoSummaryInBackground(updatedProfile)
+        }
+    }
+
+    private fun buildFastGateUserMessage(
+        ambientTail: List<AmbientMessage>,
+        sender: String,
+        cleanPrompt: String,
+        quotedContent: String?,
+        isQuoteReply: Boolean,
+        isBareMention: Boolean,
+        hasRecentContext: Boolean
+    ): String {
+        val sb = StringBuilder()
+        if (ambientTail.isNotEmpty()) {
+            sb.append("【群内最近旁听】\n")
+            for (msg in ambientTail) {
+                val speaker = msg.sender.ifBlank { "群友" }
+                sb.append(speaker).append("：").append(msg.content.trim().take(120)).append('\n')
+            }
+            sb.append('\n')
+        }
+        sb.append(
+            PromptAssembler.formatCurrentUserMessage(
+                sender = sender,
+                prompt = cleanPrompt,
+                quotedContent = quotedContent,
+                isQuoteReply = isQuoteReply,
+                isBareMention = isBareMention,
+                hasRecentContext = hasRecentContext
+            )
+        )
+        return sb.toString().trim()
+    }
+
+    private suspend fun generateDirectDeepHoldingAck(
+        config: BotConfig,
+        fastModel: String,
+        groupName: String,
+        sender: String,
+        cleanPrompt: String,
+        quotedContent: String?,
+        isQuoteReply: Boolean,
+        isBareMention: Boolean
+    ): String {
+        val ackConfig = config.copy(
+            modelName = fastModel,
+            systemPrompt = ModelOrchestrator.buildDirectDeepAckSystemPrompt(groupName)
+        )
+        val userBrief = PromptAssembler.formatCurrentUserMessage(
+            sender = sender,
+            prompt = cleanPrompt,
+            quotedContent = quotedContent,
+            isQuoteReply = isQuoteReply,
+            isBareMention = isBareMention,
+            hasRecentContext = false
+        ).take(260)
+
+        val result = withTimeoutOrNull(DIRECT_ACK_LLM_TIMEOUT_MS) {
+            LlmApiClient.chatCompletionWithUsage(
+                config = ackConfig,
+                history = emptyList(),
+                userPrompt = userBrief,
+                enableServerWebSearch = false,
+                maxAttempts = 1
+            )
+        }
+        val raw = result?.getOrNull()?.content.orEmpty()
+        return ModelOrchestrator.sanitizeHoldingAck(raw)
     }
 
     private data class LlmExchangeResult(
@@ -975,13 +1262,14 @@ class WeChatNotificationService : NotificationListenerService() {
             }
 
             is ToolDirective.WebSearch -> {
-                if (!config.webSearchEnabled) {
-                    PromptAssembler.buildToolResultFollowUpMessage("web_search", "实时联网搜索当前已关闭。")
+                // Local RSS search is retired in favor of native server-side web_search_options.
+                val hint = if (config.webSearchEnabled) {
+                    "已停用本地 RSS 搜索，当前已启用模型侧原生实时联网搜索（web_search_options）。请直接使用你内置的实时联网能力检索「${directive.query}」并给出最终纯文本回答，不要再输出 [WEB_SEARCH:...] 标签。"
                 } else {
-                    LogRepository.info("模型触发联网搜索 [${profile.displayName}] -> \"${directive.query}\"（Hop1: $hop1Usage）")
-                    val block = performWebSearch(profile.displayName, directive.query, config.searchApiKey)
-                    PromptAssembler.buildWebSearchFollowUpMessage(block)
+                    "实时联网搜索当前已关闭，请基于已有知识直接简明作答并说明时效局限。"
                 }
+                LogRepository.info("拦截旧版 [WEB_SEARCH] 标签，交由模型侧原生联网处理 [${profile.displayName}]")
+                PromptAssembler.buildToolResultFollowUpMessage("web_search", hint)
             }
 
             is ToolDirective.FetchUrl -> {
@@ -1500,9 +1788,12 @@ class WeChatNotificationService : NotificationListenerService() {
         groupId: String,
         groupName: String,
         replyChannel: ReplyChannel,
-        replyText: String
+        replyText: String,
+        customHumanDelayMs: Long? = null,
+        countAsFinalReply: Boolean = true,
+        logPrefix: String = "发送"
     ): Boolean {
-        val delayMs = Random.nextLong(DELAY_MIN_MS, DELAY_MAX_MS)
+        val delayMs = customHumanDelayMs ?: Random.nextLong(DELAY_MIN_MS, DELAY_MAX_MS)
         val job = QueuedReplyJob(
             groupId = groupId,
             groupName = groupName,
@@ -1516,11 +1807,25 @@ class WeChatNotificationService : NotificationListenerService() {
             },
             dispatchAction = {
                 when (replyChannel) {
-                    is ReplyChannel.DirectRemoteInput -> RemoteInputSender.sendReply(
-                        context = applicationContext,
-                        replyAction = replyChannel.action,
-                        replyText = replyText
-                    )
+                    is ReplyChannel.DirectRemoteInput -> {
+                        val primary = RemoteInputSender.sendReply(
+                            context = applicationContext,
+                            replyAction = replyChannel.action,
+                            replyText = replyText
+                        )
+                        if (primary.isFailure && WeChatAccessibilityService.isConnected.value) {
+                            LogRepository.info("[$groupName] RemoteInput 发送失败，切换无障碍兜底重试")
+                            WeChatAccessibilityService.sendProactiveMessageToGroup(
+                                groupName = groupName,
+                                cachedIntentProvider = {
+                                    GlobalReplyCoordinator.getLatestContentIntent(groupId, groupName)
+                                },
+                                replyText = replyText
+                            )
+                        } else {
+                            primary
+                        }
+                    }
 
                     is ReplyChannel.AccessibilityFallback -> WeChatAccessibilityService.sendReplyViaUi(
                         groupName = groupName,
@@ -1544,14 +1849,16 @@ class WeChatNotificationService : NotificationListenerService() {
 
         return outcome.result.fold(
             onSuccess = {
-                val total = replyCounter.incrementAndGet()
-                _totalRepliesSent.value = total
-                LogRepository.success("发送成功 [$groupName] (${replyChannel.label}$queueNote): ${replyText.take(100)}")
+                if (countAsFinalReply) {
+                    val total = replyCounter.incrementAndGet()
+                    _totalRepliesSent.value = total
+                }
+                LogRepository.success("${logPrefix}成功 [$groupName] (${replyChannel.label}$queueNote): ${replyText.take(100)}")
                 true
             },
             onFailure = { err ->
                 LogRepository.error(
-                    "发送失败 [$groupName] (${replyChannel.label}$queueNote): ${err.message ?: err.javaClass.simpleName}"
+                    "${logPrefix}失败 [$groupName] (${replyChannel.label}$queueNote): ${err.message ?: err.javaClass.simpleName}"
                 )
                 false
             }
@@ -1574,9 +1881,15 @@ class WeChatNotificationService : NotificationListenerService() {
 
     companion object {
         const val WECHAT_PACKAGE = "com.tencent.mm"
-        private const val APP_VERSION_NAME = "1.2.0"
+        private const val APP_VERSION_NAME = "1.3.0"
         private const val DELAY_MIN_MS = 2500L
         private const val DELAY_MAX_MS = 4501L
+        private const val FAST_DELAY_MIN_MS = 1400L
+        private const val FAST_DELAY_MAX_MS = 2601L
+        private const val HOLDING_ACK_HUMAN_DELAY_MS = 600L
+        private const val FAST_GATE_TIMEOUT_MS = 12_000L
+        private const val DIRECT_ACK_LLM_TIMEOUT_MS = 4_200L
+        private const val MIN_ESCALATED_DEEP_HOLD_MS = 1_500L
         private const val MAX_REPLY_CHARS = 1800
 
         private val replyCounter = AtomicInteger(0)

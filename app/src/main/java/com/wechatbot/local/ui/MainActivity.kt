@@ -265,11 +265,14 @@ class MainActivity : AppCompatActivity() {
         binding.tabGroups.switchAllowNewGroups.isChecked = config.defaultAllowNewGroups
         binding.tabConfig.switchWebSearchEnabled.isChecked = config.webSearchEnabled
         binding.tabConfig.switchRequireOwnerConfirmJobs.isChecked = config.requireOwnerConfirmForScheduledJobs
+        binding.tabConfig.switchSmartRoutingEnabled.isChecked = config.smartRoutingEnabled
+        binding.tabConfig.switchAckBeforeDeepEnabled.isChecked = config.ackBeforeDeepEnabled
         suppressSwitchCallback = false
 
         binding.tabConfig.etApiBaseUrl.setText(config.apiBaseUrl)
         binding.tabConfig.etApiKey.setText(config.apiKey)
         binding.tabConfig.etModelName.setText(config.modelName)
+        binding.tabConfig.etFastModelName.setText(config.fastModelName)
         binding.tabConfig.etSummaryModelName.setText(config.summaryModelName)
         binding.tabConfig.etTriggerKeywords.setText(config.triggerKeywordsRaw)
         binding.tabConfig.etSearchApiKey.setText(config.searchApiKey)
@@ -429,7 +432,10 @@ class MainActivity : AppCompatActivity() {
             )
         }
         binding.tabConfig.btnFetchModels.setOnClickListener {
-            fetchModelsFromInputs()
+            fetchModelsFromInputs(forFastModel = false)
+        }
+        binding.tabConfig.btnFetchFastModels.setOnClickListener {
+            fetchModelsFromInputs(forFastModel = true)
         }
         binding.tabConfig.btnSaveConfig.setOnClickListener {
             saveConfigFromInputs()
@@ -487,6 +493,9 @@ class MainActivity : AppCompatActivity() {
             apiBaseUrl = rawUrl,
             apiKey = binding.tabConfig.etApiKey.text?.toString()?.trim().orEmpty(),
             modelName = modelName,
+            fastModelName = binding.tabConfig.etFastModelName.text?.toString()?.trim().orEmpty(),
+            smartRoutingEnabled = binding.tabConfig.switchSmartRoutingEnabled.isChecked,
+            ackBeforeDeepEnabled = binding.tabConfig.switchAckBeforeDeepEnabled.isChecked,
             summaryModelName = binding.tabConfig.etSummaryModelName.text?.toString()?.trim().orEmpty(),
             triggerKeywordsRaw = triggerKeywordsRaw,
             ownerNamesRaw = binding.tabConfig.etOwnerNames.text?.toString()?.trim().orEmpty(),
@@ -507,8 +516,13 @@ class MainActivity : AppCompatActivity() {
         refreshOverviewSummaries()
 
         Toast.makeText(this, R.string.toast_config_saved, Toast.LENGTH_SHORT).show()
+        val fastNote = if (newConfig.isDualModelOrchestrationActive(newConfig.modelName)) {
+            "，快模=${newConfig.fastModelName}(分流=${if (newConfig.smartRoutingEnabled) "开" else "关"}/5s安抚=${if (newConfig.ackBeforeDeepEnabled) "开" else "关"})"
+        } else {
+            ""
+        }
         LogRepository.info(
-            "已保存配置：model=${newConfig.modelName}，触发词=${newConfig.triggerKeywords().joinToString("、")}，待机无操作=${updatedStandby.idleTimeoutMinutes}分钟"
+            "已保存配置：model=${newConfig.modelName}$fastNote，触发词=${newConfig.triggerKeywords().joinToString("、")}，待机无操作=${updatedStandby.idleTimeoutMinutes}分钟"
         )
     }
 
@@ -594,7 +608,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun fetchModelsFromInputs() {
+    private fun fetchModelsFromInputs(forFastModel: Boolean = false) {
         val rawUrl = binding.tabConfig.etApiBaseUrl.text?.toString()?.trim().orEmpty()
         val modelsUrl = LlmApiClient.deriveModelsUrl(rawUrl)
         if (!modelsUrl.startsWith("https://", ignoreCase = true) ||
@@ -614,8 +628,10 @@ class MainActivity : AppCompatActivity() {
         }
         binding.tabConfig.etApiKey.error = null
 
-        binding.tabConfig.btnFetchModels.isEnabled = false
-        binding.tabConfig.btnFetchModels.setText(R.string.btn_fetching_models)
+        val targetBtn = if (forFastModel) binding.tabConfig.btnFetchFastModels else binding.tabConfig.btnFetchModels
+        val idleLabelRes = if (forFastModel) R.string.btn_fetch_fast_models else R.string.btn_fetch_models
+        targetBtn.isEnabled = false
+        targetBtn.setText(R.string.btn_fetching_models)
         LogRepository.info("正在拉取模型列表：$modelsUrl")
 
         lifecycleScope.launch {
@@ -625,7 +641,7 @@ class MainActivity : AppCompatActivity() {
                     LogRepository.success(
                         "拉取模型列表成功（共 ${models.size} 个）：${models.joinToString(", ")}"
                     )
-                    showModelPickerDialog(models)
+                    showModelPickerDialog(models, forFastModel)
                 }.onFailure { err ->
                     val reason = err.message ?: err.javaClass.simpleName
                     LogRepository.error("拉取模型列表失败：$reason")
@@ -636,34 +652,45 @@ class MainActivity : AppCompatActivity() {
                     ).show()
                 }
             } finally {
-                binding.tabConfig.btnFetchModels.isEnabled = true
-                binding.tabConfig.btnFetchModels.setText(R.string.btn_fetch_models)
+                targetBtn.isEnabled = true
+                targetBtn.setText(idleLabelRes)
             }
         }
     }
 
-    private fun showModelPickerDialog(models: List<String>) {
+    private fun showModelPickerDialog(models: List<String>, forFastModel: Boolean = false) {
         if (isFinishing || isDestroyed) return
-        val currentModel = binding.tabConfig.etModelName.text?.toString()?.trim().orEmpty()
+        val targetField = if (forFastModel) binding.tabConfig.etFastModelName else binding.tabConfig.etModelName
+        val currentModel = targetField.text?.toString()?.trim().orEmpty()
         val checkedIndex = models.indexOfFirst { it.equals(currentModel, ignoreCase = true) }
         val items = models.toTypedArray()
+        val titleRes = if (forFastModel) R.string.dialog_pick_fast_model_title else R.string.dialog_pick_model_title
 
-        MaterialAlertDialogBuilder(this)
-            .setTitle(getString(R.string.dialog_pick_model_title, models.size))
+        val builder = MaterialAlertDialogBuilder(this)
+            .setTitle(getString(titleRes, models.size))
             .setSingleChoiceItems(items, checkedIndex) { dialog, which ->
                 val selected = models[which]
-                binding.tabConfig.etModelName.setText(selected)
-                binding.tabConfig.etModelName.error = null
+                targetField.setText(selected)
+                targetField.error = null
                 saveConfigFromInputs()
+                val toastRes = if (forFastModel) R.string.toast_fast_model_selected else R.string.toast_model_selected
                 Toast.makeText(
                     this,
-                    getString(R.string.toast_model_selected, selected),
+                    getString(toastRes, selected),
                     Toast.LENGTH_SHORT
                 ).show()
                 dialog.dismiss()
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .show()
+
+        if (forFastModel) {
+            builder.setNeutralButton(R.string.btn_clear_fast_model) { _, _ ->
+                binding.tabConfig.etFastModelName.setText("")
+                saveConfigFromInputs()
+                Toast.makeText(this, R.string.toast_fast_model_cleared, Toast.LENGTH_SHORT).show()
+            }
+        }
+        builder.show()
     }
 
     private fun observeStates() {
@@ -779,8 +806,13 @@ class MainActivity : AppCompatActivity() {
         val searchLabel = if (config.webSearchEnabled) "开" else "关"
         val sentCount = WeChatNotificationService.totalRepliesSent.value
 
+        val fastSegment = if (config.isDualModelOrchestrationActive(config.modelName)) {
+            " · 快模：${config.fastModelName.trim()}"
+        } else {
+            ""
+        }
         binding.tabOverview.tvOverviewModel.text =
-            "主模型：${config.modelName} · 联网搜索：$searchLabel · 本次已回复：$sentCount 条"
+            "主模型：${config.modelName}$fastSegment · 联网搜索：$searchLabel · 本次已回复：$sentCount 条"
         binding.tabOverview.tvGroupsSummary.text = getString(
             R.string.groups_summary_format,
             profiles.size,

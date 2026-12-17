@@ -8,7 +8,9 @@ object PlainTextFormatter {
     private val boldUnderscoreRegex = Regex("""__([^\n_]+?)__""")
     private val italicAsteriskRegex = Regex("""(?<![\w*])\*([^\n*]+?)\*(?![\w*])""")
     private val inlineCodeRegex = Regex("""`([^`\n]+)`""")
+    private val openAiCitationRegex = Regex("""[（(]\s*\[([^\]]+)\]\((https?://[^)\s]+)\)\s*[）)]""")
     private val markdownLinkRegex = Regex("""\[([^\]]+)\]\((https?://[^)\s]+)\)""")
+    private val utmOpenAiParamRegex = Regex("""([?&])utm_source=openai(?:&|$)""", RegexOption.IGNORE_CASE)
     private val blockquoteRegex = Regex("""(?m)^\s*>\s?""")
     private val hrRegex = Regex("""(?m)^\s*([-*_])\1{2,}\s*$""")
     private val bulletDashRegex = Regex("""(?m)^(\s*)[-*]\s+""")
@@ -24,10 +26,16 @@ object PlainTextFormatter {
             m.groupValues[1].trim()
         }
 
-        // 2. Convert Markdown links [title](url) -> title (url) (or just url if identical).
+        // 2a. Convert OpenAI native search parenthesized citations ([domain](url?utm_source=openai)) -> （来源：domain）.
+        text = openAiCitationRegex.replace(text) { m ->
+            val label = m.groupValues[1].trim()
+            if (label.isEmpty()) "" else "（来源：$label）"
+        }
+
+        // 2b. Convert Markdown links [title](url) -> title (url) (or just url if identical), stripping utm_source=openai.
         text = markdownLinkRegex.replace(text) { m ->
             val label = m.groupValues[1].trim()
-            val url = m.groupValues[2].trim()
+            val url = stripTrackingParams(m.groupValues[2].trim())
             if (label.equals(url, ignoreCase = true)) url else "$label ($url)"
         }
 
@@ -89,6 +97,13 @@ object PlainTextFormatter {
             }
         }
         return out.joinToString("\n")
+    }
+
+    private fun stripTrackingParams(url: String): String {
+        val cleaned = utmOpenAiParamRegex.replace(url) { m ->
+            if (m.value.endsWith("&")) m.groupValues[1] else ""
+        }
+        return cleaned.trimEnd('?', '&')
     }
 
     private fun splitTableCells(row: String): List<String> {

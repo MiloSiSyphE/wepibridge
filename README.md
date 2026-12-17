@@ -27,18 +27,26 @@
 - **独立 Profile 覆盖**：每个群可独立配置开关、触发词、独立模型（支持 `/v1/models` 拉取选择）、独立人设 `System Prompt`、单条回复字数建议上限、L1/L2/L3 策略与单 Session Token 上限。
 - 支持「自动发现新群（可切换白名单模式）」与手动「+ 添加群」，旧版白名单群升级时自动迁移。
 
-### 4. 本地 LLM Wiki 自我认知、渐进式披露、端侧实时 Web Search 与微信纯文本清洗
+### 4. 本地 LLM Wiki 自我认知、渐进式披露、SSE 流式传输、模型侧原生联网与纯文本清洗
 - **默认定位**：内置「专业问答与调研助手」默认对话底色（先结论后依据、客观严谨、适合微信群阅读）。
-- **微信纯文本输出规范**：默认提示词与发送前管线内置 `PlainTextFormatter`，自动清除模型偶发残留的 `###`、`**加粗**`、`` `代码` ``、`[文字](链接)` 与竖线表格，输出干净的微信纯文本。
+- **SSE 流式传输（`stream: true`）**：`LlmApiClient` 全量切换 Server-Sent Events 流式接收并请求 `stream_options.include_usage`，避免深度思考/慢检索模型因长时无首字节被网关或代理断开；支持 HTTP/1.1 无保活回退与 `HTTP 400/422` 自动兼容降级。
+- **模型侧原生实时联网搜索（`web_search_options`，默认开启）**：
+  - 放弃不稳定的端侧免费 RSS 抓取，改由支持原生联网的 OpenAI 兼容模型服务端通过 `web_search_options: {}` 一跳完成联网检索与综合回答（对不支持该字段的模型/接口自动降级兼容）；
+  - 聊天与定时任务均直享原生联网与流式防超时，大幅提升时效调研准确率与首字节稳定性。
+- **微信纯文本输出规范**：默认提示词与发送前管线内置 `PlainTextFormatter`，自动清除模型偶发残留的 `###`、`**加粗**`、`` `代码` ``、`[文字](链接)`、竖线表格以及 OpenAI 内联引用 `([domain](url?utm_source=openai))` → `（来源：domain）`，输出干净的微信纯文本。
 - **模块化本地 LLM Wiki（`assets/wiki/*.md`）**：涵盖自我身份与运行时生效模型名、架构规格、三层记忆与 Session 机制、群内指令、单机工具说明与隐私边界。
 - **全链路渐进式披露（混合模式）**：
   - L0 冻结前缀仅保留极简目录索引与 L3 一行关键词摘要；
   - 命中明确意图时零延迟在尾注展开对应文档/L3，复杂场景模型可主动发出 `[FETCH_WIKI:id]` 严格 Append-Only 二跳补查，且同一 Session 内去重不重复注入。
-- **端侧实时联网搜索（Web Search，默认开启且免 Key 可用）**：
-  - 内置免 Key 并行多源引擎（Bing Web RSS + Google News RSS + Wikipedia API），亦可在设置中选填 Tavily API Key 增强深度检索；
-  - 支持模型按需自主触发 `[WEB_SEARCH:关键词]` 二跳调研，以及群友显式发送 `@触发词 搜一下 xxx` / `联网查 xxx` 零额外轮次预搜索。
 
-### 5. 纯单机内置工具引擎与机主审批门控（v1.2.0）
+### 5. 轻重双模型编排层与 5 秒智能竞速安抚（v1.3.0）
+- **双层模型协同（`ModelOrchestrator`）**：在「配置 → 模型接口」选填快速模型（可选，留空保持单模型）即可开启轻重编排：
+  - **轻量/闲聊通道（Fast Gate）**：打招呼、日常闲聊与简短互动由快速模型（关闭联网）在 2～3 秒内直接秒回；若快速模型判断需联网核实、深度分析或调用本地工具，自动输出 `[ESCALATE_DEEP:自然过渡语]` 无缝升级主模型（若快模误吐工具标签也会自动兜底升级）。
+  - **深度直通通道（Direct Deep）**：命中调研、财报、天气、代码架构、定时任务、网页抓取、长消息等特征时跳过分流跳数，直奔主模型。
+- **智能 5 秒竞速安抚语**：主模型处理深度问题时，快速模型后台并发准备一句贴合语境的简短安抚语；**主模型 5 秒内完成则直接取消安抚语只发最终结论**，**超过 5 秒才先发安抚语**，通过原子门控（`AtomicBoolean` + `join()`）严格保证「先安抚、后正文」顺序且不将临时安抚写入会话历史。
+- **KV Cache 零损保活与双发通道兜底**：群会话纪元始终锚定在主模型上，快模直回轮次仅以 append-only 追加且不破坏主模型前缀缓存；若首条安抚语发送后微信通知 `PendingIntent` 失效，发送正文时自动切换微信搜索进群模式兜底。
+
+### 6. 纯单机内置工具引擎与机主审批门控（v1.2.0）
 - **定时任务与主动推群（SQLite v6 + `AlarmManager` + 前台服务与 WakeLock 托管）**：
   - 支持 **每日（DAILY）/ 每周（WEEKLY）/ 单次（ONCE）** 调度，支持 **AI 调研生成（自带联网搜索）/ 纯文本提醒 / 群待办播报** 三种动作，并支持同步抄送邮箱。
   - **断连自愈与延迟补跑**：定时任务强制清理陈旧连接并在 `connection closed` 等网络异常时自动切换 HTTP/1.1 重连；若依然失败，自动按 **+5 分钟 → +15 分钟 → +30 分钟** 延迟补跑（最多 3 次），不再直接顺延至次日。
@@ -49,14 +57,14 @@
 - **网页正文抓取总结（`[FETCH_URL]`）**：群友分享明文链接要求总结/解读时，端侧安全抓取并清洗 HTML 正文（内置私网/回环地址拦截防 SSRF）。
 - **群待办清单 + 白名单命名 Webhook**：按群持久化待办（增/查/完成/定时播报）；仅允许调用机主预先白名单配置的 `https://` 命名 Webhook。
 
-### 6. 渐进式 5-Tab 界面与 OLED 防烧屏待机台（v1.2.0）
+### 7. 渐进式 5-Tab 界面与 OLED 防烧屏待机台（v1.2.0）
 - **5 个底部 Tab + 二级子 Tab**：彻底告别单页瀑布流，按 **总览 / 群聊 / 工具（定时任务｜发邮件｜Webhook）/ 配置（模型接口｜触发与联网｜默认人设｜防烧屏待机）/ 日志** 渐进式展开，4 项核心权限就绪后首页引导自动折叠，适配折叠屏展开/折叠与键盘避让。
 - **OLED 防烧屏待机台（Standby Desk Mode）**：
   - **真纯黑全屏护屏**：`#000000` 全屏隐藏状态栏与导航栏，低帧率（27 fps）微光粒子漂移 + 9 区域空间位移（Pixel Shift）+ 每 10 轮穿插 4 秒纯黑像素休息。
   - **三种模式随时切换**：默认 **粒子背景 + 24 小时实时新闻轮播**（内置免 Key 多源聚合 AI·科技与财经·市场，可选全球热点与自定义关键词），可单击切换 **粒子时钟** 或 **极暗护屏**；针对 HDR OLED 屏做感知伽马亮度校准（默认约 15 nits，深夜 `00:00–07:00` 自动切约 5 nits 极暗护屏）。
   - **自动进入与微信闭环联动**：支持无操作满 N 分钟（默认 5 分钟，可自定义，填 0 关闭）自动进入待机；微信来消息时自动切去回复，发送退出微信后自动切回待机台；单击呼出 4.5 秒自动隐藏控制条，双击随时退出。
 
-### 7. 「被引用再 @」与群内指令
+### 8. 「被引用再 @」与群内指令
 - 优先解析 `EXTRA_BIG_TEXT`，支持微信常见引用块（`「原作者：原内容」` + `------` / `- - - -` / 换行 / `[引用消息]`），**只在回复正文检测触发词**，引用含 `@触发词` 的旧消息但未再次 `@` 不会误触发。
 - 支持引用消息后只打 `@触发词`（结合引用原文或 L1/L2 上下文直接回应）以及引用后发 `@触发词 记住`。
 - 群内快捷指令（携带当前群触发词）：
@@ -67,7 +75,7 @@
   - `@触发词 清除记忆`：清空本群近期对话与旁听并重置会话（保留 L3）
   - `@触发词 遗忘全部`：彻底清空本群全部三层记忆
 
-### 8. 三阶段多群并发防冲突调度与 24/7 保活
+### 9. 三阶段多群并发防冲突调度与 24/7 保活
 - **Stage 0（非阻塞有序接收）**：`onNotificationPosted` 快速提取快照投递到 `Dispatchers.IO` 有序队列，绝不阻塞主线程/Binder。
 - **Stage 1（分群 Actor 并行调模型）**：不同群并发调用大模型（全局 `Semaphore(4)` 限流防 API 429），同一群严格 FIFO 串行保护 Session 顺序，单群限队列防刷屏。
 - **Stage 2（全局单消费者发送队列）**：所有群共用唯一 FIFO 发送队列，同一时刻仅操作一次微信界面/剪贴板；排队等待自动抵扣拟人化延迟（2.5～4.5 秒），无障碍发送后校验真正退回桌面并执行 1.8～2.6 秒多群切换冷却，单条 45 秒硬超时防队列死锁，且始终取排队期间最新 `PendingIntent`。
@@ -94,7 +102,7 @@
         │   ├── java/com/wechatbot/local/
         │   │   ├── WeChatBotApp.kt
         │   │   ├── config/ (BotConfig.kt, ConfigRepository.kt)
-        │   │   ├── llm/ (LlmApiClient.kt)
+        │   │   ├── llm/ (LlmApiClient.kt, ModelOrchestrator.kt)
         │   │   ├── log/ (LogEntry.kt, LogRepository.kt)
         │   │   ├── memory/ (ChatMessage.kt, ConversationMemoryStore.kt, MemoryModels.kt, MemoryProfileRepository.kt, MemorySummarizer.kt, PromptAssembler.kt, SessionCompactor.kt)
         │   │   ├── profile/ (GroupProfile.kt)
@@ -111,6 +119,7 @@
             ├── ConversationMemoryStoreTest.kt
             ├── LlmApiClientTest.kt
             ├── MessageDeduplicatorTest.kt
+            ├── ModelOrchestratorTest.kt
             ├── MultiGroupConcurrencyTest.kt
             ├── OwnerApprovalAndToolsFixTest.kt
             ├── PromptAssemblerTest.kt
@@ -132,7 +141,7 @@
 前往本仓库的 **Releases** 页面下载最新 `wepibridge-v*.apk`，通过 USB `adb` 安装（推荐使用 `adb install`，可避免 Android 13+ 侧载“受限设置”拦截）：
 
 ```bash
-adb install -r wepibridge-v1.2.1-debug.apk
+adb install -r wepibridge-v1.3.0-debug.apk
 ```
 
 ### 方式二：本地源码构建（macOS / Linux）
@@ -152,7 +161,7 @@ mkdir -p "$ANDROID_HOME"
 yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses
 sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
-# 运行全部单元测试（62 个用例）并编译 Debug APK
+# 运行全部单元测试（69 个用例）并编译 Debug APK
 ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
 # 安装到已连接的 Android 设备
@@ -182,7 +191,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
    - 微信 -> 我 -> 设置 -> 新消息通知 -> 开启 **接收新消息通知** 与 **通知显示消息详情**。
    - 目标群聊关闭 **消息免打扰**，挂机时请退出目标群聊界面（停在微信首页或桌面）。
 7. **配置模型、机主昵称、工具与待机台**：
-   - 在 **配置 → 模型接口** 填入自己的 **API Base URL**、**API Key**（可一键 **拉取模型**）与可选 **长期记忆提炼模型**；
+   - 在 **配置 → 模型接口** 填入自己的 **API Base URL**、**API Key**、默认主模型（可一键 **拉取模型**），按需配置 **快速模型**（开启轻重分流与超 5 秒安抚语）与可选 **长期记忆提炼模型**；
    - 在 **配置 → 触发与联网** 填写全局触发词、实时联网搜索开关、以及用于群内审批定时任务的 **机主微信昵称（Owner）**；
    - 在 **配置 → 防烧屏待机** 按需调整无操作自动进入待机时长（默认 5 分钟）、显示模式、新闻频道与独立亮度；
    - 在 **群聊** Tab 按需启停目标群或进入单群详情配置独立模型、人设与 Session Token 预算；在 **工具** Tab 管理定时任务、发邮件与白名单 Webhook。

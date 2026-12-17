@@ -16,6 +16,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -132,6 +133,7 @@ object LlmApiClient {
         history: List<ChatMessage>,
         userPrompt: String,
         freshConnection: Boolean = false,
+        enableServerWebSearch: Boolean = config.webSearchEnabled,
         onRetry: ((attempt: Int, maxAttempts: Int, reason: String) -> Unit)? = null
     ): Result<String> {
         return chatCompletionWithUsage(
@@ -139,6 +141,7 @@ object LlmApiClient {
             history = history,
             userPrompt = userPrompt,
             freshConnection = freshConnection,
+            enableServerWebSearch = enableServerWebSearch,
             onRetry = onRetry
         ).map { it.content }
     }
@@ -148,6 +151,8 @@ object LlmApiClient {
         history: List<ChatMessage>,
         userPrompt: String,
         freshConnection: Boolean = false,
+        enableServerWebSearch: Boolean = config.webSearchEnabled,
+        maxAttempts: Int = MAX_CHAT_ATTEMPTS,
         onRetry: ((attempt: Int, maxAttempts: Int, reason: String) -> Unit)? = null
     ): Result<LlmReply> {
         val apiKey = config.apiKey.trim()
@@ -165,19 +170,28 @@ object LlmApiClient {
             return Result.failure(IllegalArgumentException("API URL 无效，必须为合法的 https:// 地址"))
         }
 
-        val payloadJson = buildRequestPayload(
-            model = model,
-            systemPrompt = config.systemPrompt.trim(),
-            history = history,
-            userPrompt = userPrompt
-        ).toString()
-
+        var includeWebSearch = enableServerWebSearch
+        var includeStreamOptions = true
         var lastResult: Result<LlmReply> = Result.failure(IllegalStateException("未知请求错误"))
         var lastError: Throwable? = null
         if (freshConnection) {
             httpClient.connectionPool.evictAll()
         }
-        for (attempt in 1..MAX_CHAT_ATTEMPTS) {
+
+        val effectiveMaxAttempts = maxAttempts.coerceIn(1, MAX_CHAT_ATTEMPTS)
+        var attempt = 1
+        var compatDowngrades = 0
+        while (attempt <= effectiveMaxAttempts) {
+            val payloadJson = buildRequestPayload(
+                model = model,
+                systemPrompt = config.systemPrompt.trim(),
+                history = history,
+                userPrompt = userPrompt,
+                enableStream = true,
+                includeStreamOptions = includeStreamOptions,
+                enableServerWebSearch = includeWebSearch
+            ).toString()
+
             val useFresh = freshConnection || attempt > 1
             val useHttp1 = shouldUseHttp1Fallback(attempt, lastError, freshConnection)
             if (useFresh) {
@@ -188,31 +202,54 @@ object LlmApiClient {
                 .url(endpoint)
                 .header("Authorization", "Bearer $apiKey")
                 .header("Content-Type", "application/json; charset=utf-8")
+                .header("Accept", "text/event-stream, application/json")
                 .post(payloadJson.toRequestBody(jsonMediaType))
             if (useFresh || useHttp1) {
                 requestBuilder.header("Connection", "close")
             }
 
             val client = if (useHttp1) http1FallbackClient else httpClient
-            val result = executeRequest(requestBuilder.build(), ::parseReplyWithUsage, client)
+            val result = executeStreamingChatRequest(requestBuilder.build(), client)
             if (result.isSuccess) return result
 
             lastResult = result
             val err = result.exceptionOrNull()
             lastError = err
+
+            // Compatibility safeguard: if a third-party proxy/model rejects web_search_options
+            // or stream_options with HTTP 400/422, automatically downgrade and retry immediately.
+            if (err is HttpStatusException && (err.code == 400 || err.code == 422) && compatDowngrades < 2) {
+                val msgLower = err.message.orEmpty().lowercase()
+                if (includeWebSearch &&
+                    (msgLower.contains("web_search") || msgLower.contains("unknown") || msgLower.contains("unsupported") || !includeStreamOptions)
+                ) {
+                    includeWebSearch = false
+                    compatDowngrades++
+                    onRetry?.invoke(attempt, effectiveMaxAttempts, "当前模型不支持 web_search_options，自动兼容降级")
+                    continue
+                }
+                if (includeStreamOptions) {
+                    includeStreamOptions = false
+                    compatDowngrades++
+                    onRetry?.invoke(attempt, effectiveMaxAttempts, "接口不支持 stream_options，自动兼容降级")
+                    continue
+                }
+            }
+
             val retryable = when (err) {
                 is IOException -> true
                 is HttpStatusException -> isRetryableHttpCode(err.code)
                 else -> false
             }
 
-            if (!retryable || attempt >= MAX_CHAT_ATTEMPTS) {
+            if (!retryable || attempt >= effectiveMaxAttempts) {
                 break
             }
 
             val backoffMs = RETRY_BACKOFF_MS.getOrElse(attempt - 1) { 10_000L }
-            onRetry?.invoke(attempt + 1, MAX_CHAT_ATTEMPTS, err?.message ?: "网络波动")
+            onRetry?.invoke(attempt + 1, effectiveMaxAttempts, err?.message ?: "网络波动")
             delay(backoffMs)
+            attempt++
         }
         return lastResult
     }
@@ -237,11 +274,14 @@ object LlmApiClient {
         return executeRequest(request, ::parseModelsList)
     }
 
-    private fun buildRequestPayload(
+    internal fun buildRequestPayload(
         model: String,
         systemPrompt: String,
         history: List<ChatMessage>,
-        userPrompt: String
+        userPrompt: String,
+        enableStream: Boolean = true,
+        includeStreamOptions: Boolean = true,
+        enableServerWebSearch: Boolean = false
     ): JSONObject {
         val messagesArray = JSONArray()
         if (systemPrompt.isNotEmpty()) {
@@ -264,10 +304,152 @@ object LlmApiClient {
                 .put("content", userPrompt)
         )
 
-        return JSONObject()
+        val payload = JSONObject()
             .put("model", model)
             .put("messages", messagesArray)
             .put("temperature", 0.7)
+        if (enableStream) {
+            payload.put("stream", true)
+            if (includeStreamOptions) {
+                payload.put("stream_options", JSONObject().put("include_usage", true))
+            }
+        }
+        if (enableServerWebSearch) {
+            payload.put("web_search_options", JSONObject())
+        }
+        return payload
+    }
+
+    private suspend fun executeStreamingChatRequest(
+        request: Request,
+        client: OkHttpClient = httpClient
+    ): Result<LlmReply> =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (!continuation.isActive) return
+                    val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                    continuation.resume(Result.failure(IOException("网络请求失败: $msg", e)))
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        if (!continuation.isActive) return
+                        if (!resp.isSuccessful) {
+                            val errBody = try {
+                                resp.body?.string().orEmpty()
+                            } catch (_: IOException) {
+                                ""
+                            }
+                            val detail = extractErrorMessage(errBody)
+                            continuation.resume(
+                                Result.failure(
+                                    HttpStatusException(resp.code, "HTTP ${resp.code}: $detail")
+                                )
+                            )
+                            return
+                        }
+
+                        val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                        val body = resp.body
+                        if (body == null) {
+                            continuation.resume(Result.failure(IllegalStateException("模型返回空响应体")))
+                            return
+                        }
+
+                        if (contentType.contains("text/event-stream")) {
+                            val parsed = try {
+                                body.charStream().buffered().use { reader ->
+                                    parseSseReader(reader)
+                                }
+                            } catch (e: IOException) {
+                                Result.failure(IOException("流式读取中断: ${e.message ?: e.javaClass.simpleName}", e))
+                            }
+                            continuation.resume(parsed)
+                        } else {
+                            // Some OpenAI-compatible proxies ignore stream=true and return JSON directly.
+                            val raw = try {
+                                body.string()
+                            } catch (e: IOException) {
+                                continuation.resume(Result.failure(IOException("读取响应体失败: ${e.message}", e)))
+                                return
+                            }
+                            if (raw.trimStart().startsWith("data:")) {
+                                continuation.resume(parseSseLines(raw.lineSequence()))
+                            } else {
+                                continuation.resume(parseReplyWithUsage(raw))
+                            }
+                        }
+                    }
+                }
+            })
+        }
+
+    private fun parseSseReader(reader: BufferedReader): Result<LlmReply> {
+        val lines = generateSequence { reader.readLine() }
+        return parseSseLines(lines)
+    }
+
+    internal fun parseSseLines(lines: Sequence<String>): Result<LlmReply> {
+        val contentBuilder = StringBuilder()
+        var usage = LlmUsage()
+        var sawAnyDataChunk = false
+
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (!line.startsWith("data:")) continue
+            val payload = line.removePrefix("data:").trim()
+            if (payload.isEmpty()) continue
+            if (payload == "[DONE]") break
+            sawAnyDataChunk = true
+
+            try {
+                val obj = JSONObject(payload)
+                obj.optJSONObject("error")?.let { errObj ->
+                    val errMsg = errObj.optString("message", "").trim().ifEmpty { payload.take(160) }
+                    return Result.failure(IllegalStateException("流式响应报错: $errMsg"))
+                }
+                obj.optJSONObject("usage")?.let { u ->
+                    val parsed = parseUsage(u)
+                    if (parsed.promptTokens > 0 || parsed.completionTokens > 0) {
+                        usage = parsed
+                    }
+                }
+                val choices = obj.optJSONArray("choices")
+                if (choices != null && choices.length() > 0) {
+                    val first = choices.optJSONObject(0)
+                    val delta = first?.optJSONObject("delta")
+                    if (delta != null && !delta.isNull("content")) {
+                        val piece = delta.optString("content", "")
+                        if (piece.isNotEmpty()) {
+                            contentBuilder.append(piece)
+                        }
+                    } else if (delta == null) {
+                        // Fallback for non-delta final chunk format.
+                        val msg = first?.optJSONObject("message")
+                        if (msg != null && !msg.isNull("content")) {
+                            val piece = msg.optString("content", "")
+                            if (piece.isNotEmpty()) contentBuilder.append(piece)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore malformed keepalive comment frames.
+            }
+        }
+
+        val finalContent = contentBuilder.toString().trim()
+        if (finalContent.isEmpty()) {
+            return Result.failure(
+                IllegalStateException(
+                    if (sawAnyDataChunk) "模型流式响应未返回有效文本" else "流式响应为空"
+                )
+            )
+        }
+        return Result.success(LlmReply(content = finalContent, usage = usage))
     }
 
     private suspend fun <T> executeRequest(

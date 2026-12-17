@@ -64,7 +64,8 @@ object SessionCompactor {
         return LlmApiClient.chatCompletion(
             config = compactConfig,
             history = emptyList(),
-            userPrompt = payload
+            userPrompt = payload,
+            enableServerWebSearch = false
         ).map { raw ->
             parseCompactionOutput(raw, fallbackLongTerm = profile.longTermMemory)
         }

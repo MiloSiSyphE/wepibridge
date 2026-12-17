@@ -46,7 +46,7 @@ object PromptAssembler {
             globalConfig.emailConfig.isConfigured().toString(),
             globalConfig.requireOwnerConfirmForScheduledJobs.toString(),
             webhookSig,
-            "tools_v3",
+            "tools_v4_server_search",
             dateIso
         ).joinToString("|")
     }
@@ -95,7 +95,7 @@ object PromptAssembler {
         sb.append("\n\n【按需工具协议（仅在需要调用工具时单独回复一行指令，勿附多余文字）】\n")
         sb.append("- 查本地文档：[FETCH_WIKI:文档id]（最多2个）\n")
         if (globalConfig.webSearchEnabled) {
-            sb.append("- 实时联网搜索（最新新闻/天气/数据/调研核实）：[WEB_SEARCH:精准关键词]\n")
+            sb.append("- 实时联网搜索：已开启模型侧原生联网搜索（web_search_options），遇到新闻、天气、数据、矿权、财报或时效性核查问题请直接使用模型内置联网搜索回答并简明注明来源，不要输出 [WEB_SEARCH:...] 标签。\n")
         }
         if (globalConfig.urlFetchEnabled) {
             sb.append("- 读取网页正文总结：[FETCH_URL:https://...]\n")

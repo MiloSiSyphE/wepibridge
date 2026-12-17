@@ -104,6 +104,9 @@ data class BotConfig(
     val apiBaseUrl: String = DEFAULT_API_BASE_URL,
     val apiKey: String = "",
     val modelName: String = DEFAULT_MODEL_NAME,
+    val fastModelName: String = "",
+    val smartRoutingEnabled: Boolean = true,
+    val ackBeforeDeepEnabled: Boolean = true,
     val summaryModelName: String = "",
     val triggerKeywordsRaw: String = DEFAULT_TRIGGER_KEYWORDS,
     val ownerNamesRaw: String = "",
@@ -118,6 +121,24 @@ data class BotConfig(
     val emailConfig: EmailConfig = EmailConfig(),
     val standbyConfig: StandbyConfig = StandbyConfig()
 ) {
+    fun hasDistinctFastModel(effectiveDeepModel: String): Boolean {
+        val fast = fastModelName.trim()
+        val deep = effectiveDeepModel.trim()
+        return fast.isNotEmpty() && !fast.equals(deep, ignoreCase = true)
+    }
+
+    fun isSmartRoutingActive(effectiveDeepModel: String): Boolean {
+        return smartRoutingEnabled && hasDistinctFastModel(effectiveDeepModel)
+    }
+
+    fun isDeepHoldingAckActive(effectiveDeepModel: String): Boolean {
+        return ackBeforeDeepEnabled && hasDistinctFastModel(effectiveDeepModel)
+    }
+
+    fun isDualModelOrchestrationActive(effectiveDeepModel: String): Boolean {
+        return hasDistinctFastModel(effectiveDeepModel) && (smartRoutingEnabled || ackBeforeDeepEnabled)
+    }
+
     fun ownerNames(): List<String> {
         return ownerNamesRaw
             .split(',', '，', '\n', '\r')

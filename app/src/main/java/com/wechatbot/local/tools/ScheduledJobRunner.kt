@@ -198,10 +198,10 @@ object ScheduledJobRunner {
             append("\n\n当前为定时主动推送任务（当前时间：").append(nowStr)
                 .append("，目标群：").append(job.groupName).append("）。\n")
             if (config.webSearchEnabled) {
-                append("若任务需要最新新闻、天气或在线数据，请仅回复一行：[WEB_SEARCH:精准搜索关键词]。\n")
+                append("已开启模型侧原生实时联网搜索（web_search_options），请直接使用内置联网能力核实最新天气、新闻或在线数据后再输出，不要输出 [WEB_SEARCH:...] 标签。\n")
             }
             if (config.urlFetchEnabled) {
-                append("若任务提供了链接需要读全文，请仅回复一行：[FETCH_URL:https://...]。\n")
+                append("若任务提供了具体链接需要读全文，可仅回复一行：[FETCH_URL:https://...]。\n")
             }
             append("最终输出严格使用适合微信群阅读的纯文本格式，严禁 Markdown 符号，先结论后分点，总字数简洁克制。")
         }
@@ -216,6 +216,7 @@ object ScheduledJobRunner {
             history = emptyList(),
             userPrompt = job.payload,
             freshConnection = true,
+            enableServerWebSearch = config.webSearchEnabled,
             onRetry = { attempt, maxAttempts, reason ->
                 LogRepository.info("定时任务 [${job.name}] 请求大模型波动（$reason），正在第 $attempt/$maxAttempts 次重连重试...")
             }
@@ -223,31 +224,6 @@ object ScheduledJobRunner {
 
         val directive = ToolProtocolParser.parseDirective(hop1)
         val finalRaw = when (directive) {
-            is ToolDirective.WebSearch -> if (config.webSearchEnabled) {
-                LogRepository.info("定时任务 [${job.name}] 触发联网搜索: \"${directive.query}\"")
-                val searchBlock = WebSearchClient.search(directive.query, config.searchApiKey)
-                    .fold(
-                        onSuccess = { it.formatForPrompt() },
-                        onFailure = { "<web_search_results status=\"error\">${it.message}</web_search_results>" }
-                    )
-                val hop2Prompt = PromptAssembler.buildWebSearchFollowUpMessage(searchBlock)
-                val history = listOf(
-                    ChatMessage("user", job.payload),
-                    ChatMessage("assistant", hop1)
-                )
-                LlmApiClient.chatCompletion(
-                    config = effectiveConfig,
-                    history = history,
-                    userPrompt = hop2Prompt,
-                    freshConnection = true,
-                    onRetry = { attempt, maxAttempts, reason ->
-                        LogRepository.info("定时任务 [${job.name}] 综合结果波动（$reason），正在第 $attempt/$maxAttempts 次重连重试...")
-                    }
-                ).getOrElse { return Result.failure(it) }
-            } else {
-                hop1
-            }
-
             is ToolDirective.FetchUrl -> if (config.urlFetchEnabled) {
                 LogRepository.info("定时任务 [${job.name}] 触发网页抓取: ${directive.url}")
                 val pageBlock = UrlFetcher.fetch(directive.url)
@@ -265,6 +241,7 @@ object ScheduledJobRunner {
                     history = history,
                     userPrompt = hop2Prompt,
                     freshConnection = true,
+                    enableServerWebSearch = false,
                     onRetry = { attempt, maxAttempts, reason ->
                         LogRepository.info("定时任务 [${job.name}] 网页汇总波动（$reason），正在第 $attempt/$maxAttempts 次重连重试...")
                     }

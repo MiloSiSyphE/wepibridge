@@ -21,6 +21,10 @@ class ConfigRepository(context: Context) {
             ?.takeIf { it.isNotEmpty() }
             ?: BotConfig.DEFAULT_MODEL_NAME
 
+        val fastModelName = prefs.getString(KEY_FAST_MODEL_NAME, "")?.trim().orEmpty()
+        val smartRoutingEnabled = prefs.getBoolean(KEY_SMART_ROUTING_ENABLED, true)
+        val ackBeforeDeepEnabled = prefs.getBoolean(KEY_ACK_BEFORE_DEEP_ENABLED, true)
+
         val summaryModelName = prefs.getString(KEY_SUMMARY_MODEL_NAME, "")?.trim().orEmpty()
 
         val triggerKeywordsRaw = prefs.getString(KEY_TRIGGER_KEYWORDS, null)
@@ -100,6 +104,9 @@ class ConfigRepository(context: Context) {
             apiBaseUrl = apiBaseUrl,
             apiKey = apiKey,
             modelName = modelName,
+            fastModelName = fastModelName,
+            smartRoutingEnabled = smartRoutingEnabled,
+            ackBeforeDeepEnabled = ackBeforeDeepEnabled,
             summaryModelName = summaryModelName,
             triggerKeywordsRaw = triggerKeywordsRaw,
             ownerNamesRaw = ownerNamesRaw,
@@ -121,6 +128,9 @@ class ConfigRepository(context: Context) {
             .putString(KEY_API_BASE_URL, config.apiBaseUrl.trim())
             .putString(KEY_API_KEY, config.apiKey.trim())
             .putString(KEY_MODEL_NAME, config.modelName.trim())
+            .putString(KEY_FAST_MODEL_NAME, config.fastModelName.trim())
+            .putBoolean(KEY_SMART_ROUTING_ENABLED, config.smartRoutingEnabled)
+            .putBoolean(KEY_ACK_BEFORE_DEEP_ENABLED, config.ackBeforeDeepEnabled)
             .putString(KEY_SUMMARY_MODEL_NAME, config.summaryModelName.trim())
             .putString(KEY_TRIGGER_KEYWORDS, config.triggerKeywordsRaw.trim())
             .putString(KEY_OWNER_NAMES, config.ownerNamesRaw.trim())
@@ -190,6 +200,9 @@ class ConfigRepository(context: Context) {
         private const val KEY_API_BASE_URL = "api_base_url"
         private const val KEY_API_KEY = "api_key"
         private const val KEY_MODEL_NAME = "model_name"
+        private const val KEY_FAST_MODEL_NAME = "fast_model_name"
+        private const val KEY_SMART_ROUTING_ENABLED = "smart_routing_enabled"
+        private const val KEY_ACK_BEFORE_DEEP_ENABLED = "ack_before_deep_enabled"
         private const val KEY_SUMMARY_MODEL_NAME = "summary_model_name"
         private const val KEY_TRIGGER_KEYWORDS = "trigger_keywords"
         private const val KEY_OWNER_NAMES = "owner_names"

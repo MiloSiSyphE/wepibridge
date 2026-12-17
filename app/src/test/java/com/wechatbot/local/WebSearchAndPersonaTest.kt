@@ -1,11 +1,14 @@
 package com.wechatbot.local
 
 import com.wechatbot.local.config.BotConfig
+import com.wechatbot.local.llm.LlmApiClient
 import com.wechatbot.local.memory.PromptAssembler
 import com.wechatbot.local.profile.GroupProfile
 import com.wechatbot.local.search.WebSearchClient
 import com.wechatbot.local.search.WebSearchItem
+import com.wechatbot.local.tools.PlainTextFormatter
 import com.wechatbot.local.wiki.WikiDisclosureRouter
+import com.wechatbot.local.wiki.WikiRepository
 import com.wechatbot.local.wiki.WikiRuntimeContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -141,7 +144,7 @@ class WebSearchAndPersonaTest {
             dateIso = "2026-12-16"
         )
         assertTrue(enabledPrompt.contains("2026-12-16"))
-        assertTrue(enabledPrompt.contains("[WEB_SEARCH:"))
+        assertTrue(enabledPrompt.contains("web_search_options"))
 
         val disabledPrompt = PromptAssembler.buildFrozenSystemPrompt(
             globalConfig = BotConfig(webSearchEnabled = false),
@@ -149,6 +152,63 @@ class WebSearchAndPersonaTest {
             runtime = runtime,
             dateIso = "2026-12-16"
         )
-        assertFalse(disabledPrompt.contains("[WEB_SEARCH:"))
+        assertFalse(disabledPrompt.contains("web_search_options"))
+    }
+
+    @Test
+    fun sseStreamingPayloadWebSearchOptionsAndOpenAiCitationsWork() {
+        // 1. Request payload includes stream + stream_options + web_search_options when enabled
+        val searchPayload = LlmApiClient.buildRequestPayload(
+            model = "demo-model",
+            systemPrompt = "sys",
+            history = emptyList(),
+            userPrompt = "hello",
+            enableStream = true,
+            includeStreamOptions = true,
+            enableServerWebSearch = true
+        )
+        assertTrue(searchPayload.getBoolean("stream"))
+        assertTrue(searchPayload.getJSONObject("stream_options").getBoolean("include_usage"))
+        assertTrue(searchPayload.has("web_search_options"))
+
+        val noSearchPayload = LlmApiClient.buildRequestPayload(
+            model = "demo-model",
+            systemPrompt = "sys",
+            history = emptyList(),
+            userPrompt = "hello",
+            enableServerWebSearch = false
+        )
+        assertFalse(noSearchPayload.has("web_search_options"))
+
+        // 2. SSE parser stitches delta.content, ignores reasoning_content, extracts cached usage
+        val sseLines = sequenceOf(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"internal thought\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"今日上海多云，\"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"气温3～9℃。\"}}]}",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8510,\"completion_tokens\":155,\"prompt_tokens_details\":{\"cached_tokens\":4096}}}",
+            "data: [DONE]"
+        )
+        val reply = LlmApiClient.parseSseLines(sseLines).getOrThrow()
+        assertEquals("今日上海多云，气温3～9℃。", reply.content)
+        assertEquals(8510, reply.usage.promptTokens)
+        assertEquals(155, reply.usage.completionTokens)
+        assertEquals(4096, reply.usage.cachedTokens)
+
+        // 3. OpenAI native web search citations cleaned neatly for WeChat plain text
+        val rawOpenAi = "今天上海多云。([weather.com.cn](https://www.weather.com.cn/shanghai/?utm_source=openai)) 详情见 [中国天气网](https://www.weather.com.cn/?utm_source=openai)。"
+        val cleaned = PlainTextFormatter.cleanForWeChat(rawOpenAi)
+        assertTrue(cleaned.contains("（来源：weather.com.cn）"))
+        assertTrue(cleaned.contains("中国天气网 (https://www.weather.com.cn/)"))
+        assertFalse(cleaned.contains("utm_source=openai"))
+
+        // 4. Architecture Wiki pre-discloses immediately on "接入方案"
+        val preDocs = WikiDisclosureRouter.selectPreDisclosureDocs(
+            prompt = "介绍一下你的微信接入方案",
+            quotedContent = null,
+            longTermEnabled = false,
+            longTermMemory = "",
+            alreadyDisclosed = emptySet()
+        )
+        assertTrue(WikiRepository.DOC_ARCHITECTURE in preDocs)
     }
 }

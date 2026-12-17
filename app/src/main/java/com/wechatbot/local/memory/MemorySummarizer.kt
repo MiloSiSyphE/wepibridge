@@ -38,7 +38,8 @@ object MemorySummarizer {
         return LlmApiClient.chatCompletion(
             config = summaryConfig,
             history = emptyList(),
-            userPrompt = userPayload
+            userPrompt = userPayload,
+            enableServerWebSearch = false
         ).map { raw ->
             raw.trim().take(GroupProfile.MAX_LONG_TERM_CHARS)
         }
