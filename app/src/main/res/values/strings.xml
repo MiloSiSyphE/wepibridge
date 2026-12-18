@@ -49,6 +49,11 @@
     <string name="dialog_pick_model_title">选择模型（共 %1$d 个）</string>
     <string name="hint_trigger_keywords">全局触发关键词（多个用英文或中文逗号分隔）</string>
     <string name="switch_web_search_enabled">开启模型侧原生实时联网搜索（web_search_options）</string>
+    <string name="switch_quoted_image_vision_enabled">开启引用图片识别（仅支持：引用图片 + @触发词）</string>
+    <string name="btn_grant_photo_permission">授予相册读取权限（引用图片识别必需）</string>
+    <string name="btn_photo_permission_granted">相册读取权限：已授予（可读 Pictures/WeiXin 原图）</string>
+    <string name="toast_photo_perm_granted">已获得相册读取权限，引用图片识别已就绪</string>
+    <string name="toast_photo_perm_denied">未授予相册读取权限，请在系统设置中选择「全部允许」</string>
     <string name="hint_search_api_key">外部搜索 API Key（已切换为模型侧原生联网，无需填写）</string>
     <string name="hint_group_whitelist">群白名单（留空响应所有群，多个用逗号或换行分隔）</string>
     <string name="hint_system_prompt">全局默认 System Prompt（单群未覆盖时生效）</string>
@@ -107,7 +112,7 @@
     <string name="group_memory_stats_format">当前状态：%1$s · 旁听(L1) %2$d 条 · 长期(L3) %3$d 字</string>
     <string name="switch_ambient_enabled">开启群内旁听背景（L1，按增量附尾，零费用记录非@消息）</string>
     <string name="hint_ambient_max_messages">L1 旁听单次增量上限（默认 20，45 分钟内有效）</string>
-    <string name="hint_session_max_tokens">L2 单 Session Token 压缩上限（默认 24000，支持 4000～50000；空闲60分且超8K自动冷却压缩）</string>
+    <string name="hint_session_max_tokens">L2 单 Session Token 压缩上限（默认 24000，空闲超 5 分钟自动冷却，引用机器人追问可复活原会话）</string>
     <string name="hint_short_term_max_rounds">L2 单 Session 安全轮数上限（默认 40 轮，0 表示无历史）</string>
     <string name="switch_long_term_enabled">开启长期记忆与自动提炼（L3，每 4 轮自动整理）</string>
 

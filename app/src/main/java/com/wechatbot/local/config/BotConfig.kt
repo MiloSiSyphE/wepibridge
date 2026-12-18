@@ -116,6 +116,7 @@ data class BotConfig(
     val botEnabled: Boolean = true,
     val defaultAllowNewGroups: Boolean = true,
     val webSearchEnabled: Boolean = true,
+    val quotedImageVisionEnabled: Boolean = true,
     val searchApiKey: String = "",
     val urlFetchEnabled: Boolean = true,
     val emailConfig: EmailConfig = EmailConfig(),

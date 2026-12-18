@@ -181,5 +181,16 @@ class ModelOrchestratorTest {
         val capped = ModelOrchestrator.sanitizeHoldingAck(tooLong)
         assertTrue("Expected length <= 60, was ${capped.length}", capped.length <= 60)
         assertTrue(capped.endsWith("…"))
+
+        // Duplicate / commentary+final_answer concatenation from Responses-to-Chat proxies:
+        val exactDup = ModelOrchestrator.sanitizeHoldingAck(
+            "收到，我正在辨认图片里的物品，稍等给你回复。收到，我正在辨认图片里的物品，稍等给你回复。"
+        )
+        assertEquals("收到，我正在辨认图片里的物品，稍等给你回复。", exactDup)
+
+        val commentaryPlusFinal = ModelOrchestrator.sanitizeHoldingAck(
+            "收到，我先根据原图辨认一下，稍后告诉你。收到，我先辨认一下图片内容，稍后告诉你。"
+        )
+        assertEquals("收到，我先辨认一下图片内容，稍后告诉你。", commentaryPlusFinal)
     }
 }

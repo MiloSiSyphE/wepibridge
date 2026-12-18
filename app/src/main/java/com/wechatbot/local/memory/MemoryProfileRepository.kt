@@ -16,9 +16,12 @@ object MemoryProfileRepository {
 
     const val DEFAULT_AMBIENT_TTL_MS = 45L * 60L * 1000L
     const val DEFAULT_SHORT_TERM_TTL_MS = 12L * 60L * 60L * 1000L
-    const val COLD_IDLE_TTL_MS = 60L * 60L * 1000L
-    const val COLD_IDLE_MIN_TOKENS = 8_000
-    const val HARD_IDLE_TTL_MS = 12L * 60L * 60L * 1000L
+    const val WARM_SESSION_TTL_MS = 5L * 60L * 1000L
+    const val FOLLOW_UP_REVIVE_TTL_MS = 24L * 60L * 60L * 1000L
+    const val COLD_IDLE_TTL_MS = WARM_SESSION_TTL_MS
+    const val COLD_IDLE_MIN_TOKENS = 0
+    const val HARD_IDLE_TTL_MS = FOLLOW_UP_REVIVE_TTL_MS
+    private const val MAX_ARCHIVED_SESSIONS_PER_GROUP = 8
 
     private const val AMBIENT_DEDUP_WINDOW_MS = 10_000L
     private const val MIN_AMBIENT_STORAGE_KEEP = 30
@@ -366,6 +369,154 @@ object MemoryProfileRepository {
         }
     }
 
+    fun isGroupSessionCooledDown(
+        groupId: String,
+        warmIdleTtlMs: Long = WARM_SESSION_TTL_MS,
+        reviveTtlMs: Long = FOLLOW_UP_REVIVE_TTL_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (groupId.isBlank()) return false
+        synchronized(lock) {
+            val db = requireHelper().readableDatabase
+            val active = queryActiveSessionLocked(db, groupId)
+            if (active != null && active.turnCount > 0) {
+                val idleMs = (nowMs - active.lastActiveAt).coerceAtLeast(0L)
+                return idleMs > warmIdleTtlMs && idleMs <= reviveTtlMs
+            }
+            val latestArchived = queryLatestRevivableSessionLocked(db, groupId, reviveTtlMs, nowMs)
+            return latestArchived != null
+        }
+    }
+
+    fun hasAnyRevivableSession(
+        groupId: String,
+        reviveTtlMs: Long = FOLLOW_UP_REVIVE_TTL_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (groupId.isBlank()) return false
+        synchronized(lock) {
+            val db = requireHelper().readableDatabase
+            val active = queryActiveSessionLocked(db, groupId)
+            if (active != null && active.turnCount > 0 && (nowMs - active.lastActiveAt) <= reviveTtlMs) {
+                return true
+            }
+            return queryLatestRevivableSessionLocked(db, groupId, reviveTtlMs, nowMs) != null
+        }
+    }
+
+    /**
+     * Searches recent assistant replies across active and archived sessions of [groupId]
+     * to determine whether [quotedText] is quoting one of our own bot messages, and if so
+     * returns the exact [BotReplySessionMatch] whose session should be revived.
+     */
+    fun findSessionMatchingBotReply(
+        groupId: String,
+        quotedText: String,
+        reviveTtlMs: Long = FOLLOW_UP_REVIVE_TTL_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): BotReplySessionMatch? {
+        if (groupId.isBlank() || quotedText.isBlank()) return null
+        val cutoff = nowMs - reviveTtlMs
+        val candidates = synchronized(lock) {
+            val db = requireHelper().readableDatabase
+            val list = ArrayList<Triple<String, Int, String>>()
+            db.rawQuery(
+                """
+                SELECT m.session_id, s.epoch, m.content
+                FROM ${BotDatabaseHelper.TABLE_SESSION_MESSAGES} m
+                INNER JOIN ${BotDatabaseHelper.TABLE_GROUP_SESSIONS} s
+                    ON m.session_id = s.session_id
+                WHERE m.group_id = ?
+                  AND m.role = 'assistant'
+                  AND s.last_active_at >= ?
+                ORDER BY m.id DESC
+                LIMIT 40
+                """.trimIndent(),
+                arrayOf(groupId, cutoff.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    list.add(
+                        Triple(
+                            cursor.getString(0),
+                            cursor.getInt(1),
+                            cursor.getString(2).orEmpty()
+                        )
+                    )
+                }
+            }
+            list
+        }
+        return matchBotReplyCandidate(quotedText, candidates)
+    }
+
+    internal fun matchBotReplyCandidate(
+        rawQuotedText: String,
+        candidates: List<Triple<String, Int, String>>
+    ): BotReplySessionMatch? {
+        if (rawQuotedText.isBlank() || candidates.isEmpty()) return null
+        val strippedAuthor = stripOptionalQuotedAuthorPrefix(rawQuotedText)
+        val normalizedQuote = normalizeMatchText(strippedAuthor)
+        if (normalizedQuote.length < 4) return null
+        val probe = normalizedQuote.take(40)
+
+        for ((sessionId, epoch, replyContent) in candidates) {
+            val normalizedReply = normalizeMatchText(replyContent)
+            if (normalizedReply.length < 4) continue
+            val directHit = normalizedReply.contains(probe) ||
+                (normalizedReply.length >= 8 && normalizedQuote.contains(normalizedReply.take(28)))
+            if (directHit) {
+                return BotReplySessionMatch(
+                    sessionId = sessionId,
+                    epoch = epoch,
+                    matchedReplyPreview = replyContent.trim().take(48)
+                )
+            }
+            // Fuzzy fallback for slightly OCR-truncated quote pills (e.g. missing 1-2 chars).
+            if (probe.length >= 8 && bigramOverlapRatio(probe, normalizedReply) >= 0.72) {
+                return BotReplySessionMatch(
+                    sessionId = sessionId,
+                    epoch = epoch,
+                    matchedReplyPreview = replyContent.trim().take(48)
+                )
+            }
+        }
+        return null
+    }
+
+    private fun stripOptionalQuotedAuthorPrefix(text: String): String {
+        val trimmed = text.trim()
+        val colonIdx = trimmed.indexOfAny(charArrayOf(':', '：'))
+        if (colonIdx in 1..28) {
+            val prefix = trimmed.substring(0, colonIdx).trim()
+            if (!prefix.equals("http", ignoreCase = true) &&
+                !prefix.equals("https", ignoreCase = true) &&
+                !prefix.contains('\n')
+            ) {
+                val rest = trimmed.substring(colonIdx + 1).trim()
+                if (rest.length >= 4) return rest
+            }
+        }
+        return trimmed
+    }
+
+    private fun normalizeMatchText(text: String): String {
+        return text
+            .replace(Regex("""[…\.]{2,}$"""), "")
+            .replace(Regex("""[\s「」『』“”"'‘’【】\[\]（）()·•,，。!！?？:：;；\-—]+"""), "")
+            .lowercase()
+    }
+
+    private fun bigramOverlapRatio(needle: String, haystack: String): Double {
+        if (needle.length < 2 || haystack.length < 2) return 0.0
+        var hits = 0
+        val total = needle.length - 1
+        for (i in 0 until total) {
+            val bg = needle.substring(i, i + 2)
+            if (haystack.contains(bg)) hits++
+        }
+        return hits.toDouble() / total.toDouble()
+    }
+
     fun acquireOrRotateSession(
         groupId: String,
         modelName: String,
@@ -373,20 +524,101 @@ object MemoryProfileRepository {
         maxTokens: Int,
         maxRounds: Int,
         buildFrozenSystemPrompt: (nextEpoch: Int, handoffSummary: String) -> String,
-        coldIdleTtlMs: Long = COLD_IDLE_TTL_MS,
+        isFollowUpToBot: Boolean = false,
+        reviveSessionId: String? = null,
+        coldIdleTtlMs: Long = WARM_SESSION_TTL_MS,
         coldIdleMinTokens: Int = COLD_IDLE_MIN_TOKENS,
-        hardIdleTtlMs: Long = HARD_IDLE_TTL_MS,
+        hardIdleTtlMs: Long = FOLLOW_UP_REVIVE_TTL_MS,
         nowMs: Long = System.currentTimeMillis()
     ): SessionAcquireResult {
         synchronized(lock) {
             val db = requireHelper().writableDatabase
             val active = queryActiveSessionLocked(db, groupId)
 
+            // 1. Follow-up targeting a specific archived/cooled session (e.g. quoting a specific bot reply):
+            if (!reviveSessionId.isNullOrBlank()) {
+                val target = querySessionByIdLocked(db, reviveSessionId)
+                if (target != null &&
+                    target.groupId == groupId &&
+                    target.turnCount > 0 &&
+                    (nowMs - target.lastActiveAt).coerceAtLeast(0L) <= hardIdleTtlMs &&
+                    (maxTokens <= 0 || target.estimatedTokens < maxTokens) &&
+                    (maxRounds <= 0 || target.turnCount < maxRounds)
+                ) {
+                    val idleMs = (nowMs - target.lastActiveAt).coerceAtLeast(0L)
+                    val wasCooledOrInactive = !target.isActive || idleMs > coldIdleTtlMs
+                    val revived = reactivateSessionLocked(
+                        db = db,
+                        target = target,
+                        modelName = modelName,
+                        profileFingerprint = profileFingerprint,
+                        buildFrozenSystemPrompt = buildFrozenSystemPrompt,
+                        nowMs = nowMs
+                    )
+                    val history = if (maxRounds > 0) loadSessionMessagesLocked(db, revived.sessionId) else emptyList()
+                    val idleMin = (idleMs / 60_000L).coerceAtLeast(1L)
+                    return SessionAcquireResult(
+                        session = revived,
+                        historyMessages = history,
+                        rotatedFromPrevious = false,
+                        rotationReason = null,
+                        previousSessionId = null,
+                        revivedFromCooldown = wasCooledOrInactive,
+                        revivalReason = if (wasCooledOrInactive) {
+                            "引用机器人回复，已复用冷却会话 Session#e${revived.epoch}（空闲${idleMin}分钟）"
+                        } else {
+                            null
+                        }
+                    )
+                }
+            }
+
+            // 2. Follow-up without an explicit session ID: revive active cooled session or latest archived session.
+            if (isFollowUpToBot) {
+                val candidate = if (active != null && active.turnCount > 0) {
+                    active
+                } else {
+                    queryLatestRevivableSessionLocked(db, groupId, hardIdleTtlMs, nowMs)
+                }
+                if (candidate != null &&
+                    (nowMs - candidate.lastActiveAt).coerceAtLeast(0L) <= hardIdleTtlMs &&
+                    (maxTokens <= 0 || candidate.estimatedTokens < maxTokens) &&
+                    (maxRounds <= 0 || candidate.turnCount < maxRounds)
+                ) {
+                    val idleMs = (nowMs - candidate.lastActiveAt).coerceAtLeast(0L)
+                    val wasCooledOrInactive = !candidate.isActive || idleMs > coldIdleTtlMs
+                    val revived = reactivateSessionLocked(
+                        db = db,
+                        target = candidate,
+                        modelName = modelName,
+                        profileFingerprint = profileFingerprint,
+                        buildFrozenSystemPrompt = buildFrozenSystemPrompt,
+                        nowMs = nowMs
+                    )
+                    val history = if (maxRounds > 0) loadSessionMessagesLocked(db, revived.sessionId) else emptyList()
+                    val idleMin = (idleMs / 60_000L).coerceAtLeast(1L)
+                    return SessionAcquireResult(
+                        session = revived,
+                        historyMessages = history,
+                        rotatedFromPrevious = false,
+                        rotationReason = null,
+                        previousSessionId = null,
+                        revivedFromCooldown = wasCooledOrInactive,
+                        revivalReason = if (wasCooledOrInactive) {
+                            "追问复活冷却会话 Session#e${revived.epoch}（空闲${idleMin}分钟）"
+                        } else {
+                            null
+                        }
+                    )
+                }
+            }
+
             val rotationReason = evaluateSessionRotationReason(
                 active = active,
                 profileFingerprint = profileFingerprint,
                 maxTokens = maxTokens,
                 maxRounds = maxRounds,
+                isFollowUpToBot = isFollowUpToBot,
                 coldIdleTtlMs = coldIdleTtlMs,
                 coldIdleMinTokens = coldIdleMinTokens,
                 hardIdleTtlMs = hardIdleTtlMs,
@@ -409,7 +641,15 @@ object MemoryProfileRepository {
             }
 
             val profile = queryProfileByIdLocked(db, groupId)
-            val handoffSummary = profile?.pendingHandoffSummary?.trim().orEmpty()
+            val isCooldownRotation = rotationReason?.contains("会话已冷却") == true
+            // When rotating due to 5-minute idle cooldown, start a truly clean fresh session
+            // without injecting the previous unrelated topic's handoff summary (the cooled session
+            // stays archived in SQLite so quoting our reply revives it cleanly on demand).
+            val handoffSummary = if (isCooldownRotation) {
+                ""
+            } else {
+                profile?.pendingHandoffSummary?.trim().orEmpty()
+            }
             val nextEpoch = queryMaxEpochLocked(db, groupId) + 1
             val frozenPrompt = buildFrozenSystemPrompt(nextEpoch, handoffSummary)
             val initialTokens = TokenEstimator.estimateText(frozenPrompt)
@@ -471,18 +711,23 @@ object MemoryProfileRepository {
         profileFingerprint: String,
         maxTokens: Int,
         maxRounds: Int,
-        coldIdleTtlMs: Long = COLD_IDLE_TTL_MS,
+        isFollowUpToBot: Boolean = false,
+        coldIdleTtlMs: Long = WARM_SESSION_TTL_MS,
         coldIdleMinTokens: Int = COLD_IDLE_MIN_TOKENS,
-        hardIdleTtlMs: Long = HARD_IDLE_TTL_MS,
+        hardIdleTtlMs: Long = FOLLOW_UP_REVIVE_TTL_MS,
         nowMs: Long = System.currentTimeMillis()
     ): String? {
         if (active == null) return "首次创建会话"
         if (active.profileFingerprint != profileFingerprint) return "群配置/模型变更"
 
         val idleMs = (nowMs - active.lastActiveAt).coerceAtLeast(0L)
-        if (idleMs > hardIdleTtlMs) return "会话空闲超12小时"
-        if (idleMs > coldIdleTtlMs && active.estimatedTokens >= coldIdleMinTokens) {
-            return "冷却压缩（空闲超60分钟且达${TokenEstimator.formatCompact(active.estimatedTokens)}）"
+        if (idleMs > hardIdleTtlMs) {
+            val hours = (hardIdleTtlMs / (60L * 60L * 1000L)).coerceAtLeast(1L)
+            return "会话空闲超${hours}小时"
+        }
+        if (!isFollowUpToBot && idleMs > coldIdleTtlMs && active.estimatedTokens >= coldIdleMinTokens) {
+            val mins = (coldIdleTtlMs / 60_000L).coerceAtLeast(1L)
+            return "会话已冷却（空闲超${mins}分钟，新开轻量会话）"
         }
         if (maxTokens > 0 && active.estimatedTokens >= maxTokens) {
             return "达到Token预算上限(${TokenEstimator.formatCompact(active.estimatedTokens)}/${TokenEstimator.formatCompact(maxTokens)})"
@@ -491,6 +736,76 @@ object MemoryProfileRepository {
             return "达到单会话最大轮数(${active.turnCount}/$maxRounds)"
         }
         return null
+    }
+
+    private fun reactivateSessionLocked(
+        db: SQLiteDatabase,
+        target: GroupSession,
+        modelName: String,
+        profileFingerprint: String,
+        buildFrozenSystemPrompt: (nextEpoch: Int, handoffSummary: String) -> String,
+        nowMs: Long
+    ): GroupSession {
+        val fingerprintChanged = target.profileFingerprint != profileFingerprint
+        val updatedPrompt = if (fingerprintChanged) {
+            buildFrozenSystemPrompt(target.epoch, target.handoffSummary)
+        } else {
+            target.frozenSystemPrompt
+        }
+        val revived = target.copy(
+            isActive = true,
+            modelName = if (fingerprintChanged) modelName else target.modelName,
+            profileFingerprint = profileFingerprint,
+            frozenSystemPrompt = updatedPrompt,
+            lastActiveAt = nowMs
+        )
+        db.beginTransaction()
+        try {
+            deactivateSessionsLocked(db, target.groupId)
+            val cv = ContentValues().apply {
+                put("is_active", 1)
+                put("last_active_at", nowMs)
+                if (fingerprintChanged) {
+                    put("model_name", revived.modelName)
+                    put("profile_fingerprint", revived.profileFingerprint)
+                    put("frozen_system_prompt", revived.frozenSystemPrompt)
+                }
+            }
+            db.update(
+                BotDatabaseHelper.TABLE_GROUP_SESSIONS,
+                cv,
+                "session_id = ?",
+                arrayOf(target.sessionId)
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        refreshFlowsLocked(db)
+        return revived
+    }
+
+    private fun queryLatestRevivableSessionLocked(
+        db: SQLiteDatabase,
+        groupId: String,
+        reviveTtlMs: Long,
+        nowMs: Long
+    ): GroupSession? {
+        val cutoff = nowMs - reviveTtlMs
+        db.rawQuery(
+            """
+            SELECT session_id, group_id, epoch, is_active, model_name, profile_fingerprint,
+                   frozen_system_prompt, handoff_summary, disclosed_docs, last_ambient_id,
+                   turn_count, estimated_tokens, created_at, last_active_at
+            FROM ${BotDatabaseHelper.TABLE_GROUP_SESSIONS}
+            WHERE group_id = ? AND turn_count > 0 AND last_active_at >= ?
+            ORDER BY last_active_at DESC
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(groupId, cutoff.toString())
+        ).use { cursor ->
+            return if (cursor.moveToFirst()) cursor.toGroupSession() else null
+        }
     }
 
     fun recordSessionRound(
@@ -1154,8 +1469,8 @@ object MemoryProfileRepository {
               AND session_id NOT IN (
                 SELECT session_id FROM ${BotDatabaseHelper.TABLE_GROUP_SESSIONS}
                 WHERE group_id = ?
-                ORDER BY epoch DESC
-                LIMIT 3
+                ORDER BY last_active_at DESC
+                LIMIT $MAX_ARCHIVED_SESSIONS_PER_GROUP
               )
             """.trimIndent(),
             arrayOf(groupId, groupId)
@@ -1167,8 +1482,8 @@ object MemoryProfileRepository {
               AND session_id NOT IN (
                 SELECT session_id FROM ${BotDatabaseHelper.TABLE_GROUP_SESSIONS}
                 WHERE group_id = ?
-                ORDER BY epoch DESC
-                LIMIT 3
+                ORDER BY last_active_at DESC
+                LIMIT $MAX_ARCHIVED_SESSIONS_PER_GROUP
               )
             """.trimIndent(),
             arrayOf(groupId, groupId)

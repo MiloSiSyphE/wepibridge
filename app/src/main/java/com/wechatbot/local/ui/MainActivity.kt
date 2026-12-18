@@ -58,6 +58,7 @@ import com.wechatbot.local.tools.TodoAndToolsRepository
 import com.wechatbot.local.tools.WebhookConfig
 import com.wechatbot.local.wechat.GlobalReplyCoordinator
 import com.wechatbot.local.wechat.WeChatAccessibilityService
+import com.wechatbot.local.wechat.WeChatMediaStoreReader
 import com.wechatbot.local.wechat.WeChatNotificationService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -87,6 +88,19 @@ class MainActivity : AppCompatActivity() {
         if (granted && configRepository.load().botEnabled) {
             KeepAliveForegroundService.start(this)
         }
+    }
+
+    private val readMediaImagesLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val messageRes = if (granted) {
+            R.string.toast_photo_perm_granted
+        } else {
+            R.string.toast_photo_perm_denied
+        }
+        Toast.makeText(this, messageRes, Toast.LENGTH_SHORT).show()
+        refreshPermissionAndServiceStatus()
+        refreshOverviewSummaries()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -264,6 +278,7 @@ class MainActivity : AppCompatActivity() {
         binding.switchBotEnabled.isChecked = config.botEnabled
         binding.tabGroups.switchAllowNewGroups.isChecked = config.defaultAllowNewGroups
         binding.tabConfig.switchWebSearchEnabled.isChecked = config.webSearchEnabled
+        binding.tabConfig.switchQuotedImageVisionEnabled.isChecked = config.quotedImageVisionEnabled
         binding.tabConfig.switchRequireOwnerConfirmJobs.isChecked = config.requireOwnerConfirmForScheduledJobs
         binding.tabConfig.switchSmartRoutingEnabled.isChecked = config.smartRoutingEnabled
         binding.tabConfig.switchAckBeforeDeepEnabled.isChecked = config.ackBeforeDeepEnabled
@@ -431,6 +446,21 @@ class MainActivity : AppCompatActivity() {
                 if (isChecked) "已开启实时联网搜索（Web Search）" else "已关闭实时联网搜索（Web Search）"
             )
         }
+        binding.tabConfig.switchQuotedImageVisionEnabled.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchCallback) return@setOnCheckedChangeListener
+            configRepository.setQuotedImageVisionEnabled(isChecked)
+            refreshOverviewSummaries()
+            LogRepository.info(
+                if (isChecked) "已开启引用图片识别（无障碍保存 + MediaStore 读取）" else "已关闭引用图片识别"
+            )
+        }
+        binding.tabConfig.btnGrantPhotoPermission.setOnClickListener {
+            if (WeChatMediaStoreReader.hasReadMediaPermission(this)) {
+                Toast.makeText(this, R.string.toast_photo_perm_granted, Toast.LENGTH_SHORT).show()
+            } else {
+                readMediaImagesLauncher.launch(WeChatMediaStoreReader.requiredPermission())
+            }
+        }
         binding.tabConfig.btnFetchModels.setOnClickListener {
             fetchModelsFromInputs(forFastModel = false)
         }
@@ -505,6 +535,7 @@ class MainActivity : AppCompatActivity() {
             botEnabled = binding.switchBotEnabled.isChecked,
             defaultAllowNewGroups = binding.tabGroups.switchAllowNewGroups.isChecked,
             webSearchEnabled = binding.tabConfig.switchWebSearchEnabled.isChecked,
+            quotedImageVisionEnabled = binding.tabConfig.switchQuotedImageVisionEnabled.isChecked,
             searchApiKey = binding.tabConfig.etSearchApiKey.text?.toString()?.trim().orEmpty(),
             urlFetchEnabled = existing.urlFetchEnabled,
             emailConfig = existing.emailConfig,
@@ -804,6 +835,11 @@ class MainActivity : AppCompatActivity() {
         val enabledHooks = TodoAndToolsRepository.webhooks.value.count { it.enabled }
         val emailStatus = if (config.emailConfig.isConfigured()) "已就绪" else "未配置"
         val searchLabel = if (config.webSearchEnabled) "开" else "关"
+        val visionLabel = when {
+            !config.quotedImageVisionEnabled -> "关"
+            WeChatMediaStoreReader.hasReadMediaPermission(this) -> "开"
+            else -> "缺相册权限"
+        }
         val sentCount = WeChatNotificationService.totalRepliesSent.value
 
         val fastSegment = if (config.isDualModelOrchestrationActive(config.modelName)) {
@@ -812,7 +848,7 @@ class MainActivity : AppCompatActivity() {
             ""
         }
         binding.tabOverview.tvOverviewModel.text =
-            "主模型：${config.modelName}$fastSegment · 联网搜索：$searchLabel · 本次已回复：$sentCount 条"
+            "主模型：${config.modelName}$fastSegment · 联网：$searchLabel · 引用识图：$visionLabel · 已回复：$sentCount 条"
         binding.tabOverview.tvGroupsSummary.text = getString(
             R.string.groups_summary_format,
             profiles.size,
@@ -883,6 +919,13 @@ class MainActivity : AppCompatActivity() {
             )
         }
         binding.tabOverview.btnRequestPostNotif.isEnabled = !postNotifGranted
+
+        val photoGranted = WeChatMediaStoreReader.hasReadMediaPermission(this)
+        binding.tabConfig.btnGrantPhotoPermission.setText(
+            if (photoGranted) R.string.btn_photo_permission_granted else R.string.btn_grant_photo_permission
+        )
+        binding.tabConfig.btnGrantPhotoPermission.isEnabled = !photoGranted
+
         updateProgressivePermActionsDefault()
     }
 

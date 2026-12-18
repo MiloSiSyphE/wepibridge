@@ -9,6 +9,7 @@ import androidx.core.app.NotificationCompat
 import com.wechatbot.local.config.BotConfig
 import com.wechatbot.local.config.ConfigRepository
 import com.wechatbot.local.llm.FastGateDecision
+import com.wechatbot.local.llm.ImageAttachment
 import com.wechatbot.local.llm.InitialRouteLane
 import com.wechatbot.local.llm.LlmApiClient
 import com.wechatbot.local.llm.LlmUsage
@@ -299,6 +300,54 @@ class WeChatNotificationService : NotificationListenerService() {
 
         when (triggerResult) {
             is WeChatMessageParser.TriggerResult.NotTriggered -> {
+                val matchedBotQuote = extracted.quotedContent?.let {
+                    MemoryProfileRepository.findSessionMatchingBotReply(profile.groupId, it)
+                }
+                val directAlertFollowUp = extracted.isSingleMessageDirectAlertToMe() &&
+                    MemoryProfileRepository.hasAnyRevivableSession(profile.groupId)
+
+                if (extracted.rawBadgePrefix.isNotEmpty() || extracted.isQuoteReply) {
+                    LogRepository.info(
+                        "角标/引用诊断 [${profile.displayName}]: atMe=${extracted.hasAtMeBadge}, quoteMe=${extracted.hasQuoteMeBadge}, unread=${extracted.unreadBadgeCount}, quoteText=${!extracted.quotedContent.isNullOrBlank()}, matchedBot=${matchedBotQuote != null}"
+                    )
+                }
+
+                if (matchedBotQuote != null || directAlertFollowUp) {
+                    val reasonLabel = if (matchedBotQuote != null) {
+                        "引用机器人回复 Session#e${matchedBotQuote.epoch}"
+                    } else {
+                        "微信直接回复/引用角标"
+                    }
+                    LogRepository.info("检测到引用追问 [${profile.displayName}]（免@触发 · $reasonLabel）")
+                    val followUpPrompt = WeChatMessageParser.normalizeSpaces(extracted.messageContent)
+                        .let { normalized ->
+                            // Strip inline quote block if present so cleanPrompt only holds the user's new question.
+                            val extractedQuote = extracted.quotedContent
+                            if (!extractedQuote.isNullOrBlank()) {
+                                normalized.replace("「$extractedQuote」", " ")
+                                    .replace(Regex("""[-—─_]{3,}"""), " ")
+                                    .trim()
+                            } else {
+                                normalized.trim()
+                            }
+                        }
+                    dispatchTriggeredTask(snapshot, profile, extracted.sender, extracted.messageContent) { ch ->
+                        handlePrompt(
+                            initialProfile = profile,
+                            sender = extracted.sender,
+                            cleanPrompt = followUpPrompt,
+                            rawMessageContent = extracted.messageContent,
+                            quotedContent = extracted.quotedContent,
+                            isQuoteReply = true,
+                            isBareMention = followUpPrompt.isBlank(),
+                            isFollowUpToBot = true,
+                            explicitReviveSessionId = matchedBotQuote?.sessionId,
+                            replyChannel = ch
+                        )
+                    }
+                    return
+                }
+
                 if (profile.ambientEnabled && profile.ambientMaxMessages > 0) {
                     val ambientText = WeChatMessageParser.formatAmbientContent(extracted)
                     val recorded = MemoryProfileRepository.appendAmbientMessage(
@@ -362,6 +411,7 @@ class WeChatNotificationService : NotificationListenerService() {
                         initialProfile = profile,
                         sender = triggerResult.sender,
                         cleanPrompt = "",
+                        rawMessageContent = triggerResult.rawMessageContent,
                         quotedContent = null,
                         isQuoteReply = triggerResult.isQuoteReply,
                         isBareMention = true,
@@ -387,6 +437,7 @@ class WeChatNotificationService : NotificationListenerService() {
                         initialProfile = profile,
                         sender = triggerResult.sender,
                         cleanPrompt = triggerResult.cleanPrompt,
+                        rawMessageContent = triggerResult.rawMessageContent,
                         quotedContent = triggerResult.quotedContent,
                         isQuoteReply = triggerResult.isQuoteReply,
                         isBareMention = false,
@@ -656,9 +707,12 @@ class WeChatNotificationService : NotificationListenerService() {
         initialProfile: GroupProfile,
         sender: String,
         cleanPrompt: String,
+        rawMessageContent: String = cleanPrompt,
         quotedContent: String?,
         isQuoteReply: Boolean,
         isBareMention: Boolean,
+        isFollowUpToBot: Boolean = false,
+        explicitReviveSessionId: String? = null,
         replyChannel: ReplyChannel
     ) {
         val profile = MemoryProfileRepository.getProfile(initialProfile.groupId) ?: initialProfile
@@ -701,12 +755,210 @@ class WeChatNotificationService : NotificationListenerService() {
         val sessionMaxRounds = profile.shortTermMaxRounds
         val sessionMaxTokens = profile.sessionMaxTokens
 
+        // Stage A: Resolve quote context BEFORE acquiring/rotating the session so that:
+        // 1. Quoting our own bot message after the 5-minute cooldown revives THAT exact archived session!
+        // 2. Quoting an image opens, saves, and reads the original file from MediaStore.
+        var effectiveQuotedContent = quotedContent
+        var effectiveIsQuoteReply = isQuoteReply
+        var effectiveFollowUpToBot = isFollowUpToBot
+        var effectiveReviveSessionId = explicitReviveSessionId
+
+        if (effectiveReviveSessionId == null && !effectiveQuotedContent.isNullOrBlank()) {
+            MemoryProfileRepository.findSessionMatchingBotReply(profile.groupId, effectiveQuotedContent)?.let { match ->
+                effectiveFollowUpToBot = true
+                effectiveReviveSessionId = match.sessionId
+                LogRepository.info(
+                    "通知引用命中机器人历史回复 [${profile.displayName}] -> Session#e${match.epoch}，判定为追问"
+                )
+            }
+        }
+
+        val isSessionCooledDown = MemoryProfileRepository.isGroupSessionCooledDown(profile.groupId)
+        val hasRecentGroupImage = if (config.quotedImageVisionEnabled) {
+            MemoryProfileRepository.getRecentAmbientMessages(
+                groupId = profile.groupId,
+                limit = 15,
+                ttlMs = RECENT_IMAGE_AMBIENT_WINDOW_MS
+            ).any { QuotedImageHelper.isAmbientImageMessage(it.content) }
+        } else {
+            false
+        }
+        val wantImageCapture = config.quotedImageVisionEnabled &&
+            QuotedImageHelper.shouldAttemptQuotedImageCapture(
+                cleanPrompt = cleanPrompt,
+                quotedContent = effectiveQuotedContent,
+                isQuoteReply = effectiveIsQuoteReply,
+                isBareMention = isBareMention,
+                hasRecentGroupImage = hasRecentGroupImage
+            )
+        val wantCooldownFollowUpCheck = isSessionCooledDown &&
+            !effectiveFollowUpToBot &&
+            effectiveReviveSessionId == null &&
+            QuotedImageHelper.shouldInspectCooldownFollowUp(
+                cleanPrompt = cleanPrompt,
+                quotedContent = effectiveQuotedContent,
+                isQuoteReply = effectiveIsQuoteReply,
+                isBareMention = isBareMention,
+                isSessionCooledDown = isSessionCooledDown
+            )
+
+        var capturedImages: List<ImageAttachment> = emptyList()
+        var capturedImageSummary: String? = null
+        var visionSystemNote: String? = null
+
+        if (wantImageCapture || wantCooldownFollowUpCheck) {
+            val captureIntent = (replyChannel as? ReplyChannel.AccessibilityFallback)?.contentIntent
+                ?: GlobalReplyCoordinator.getLatestContentIntent(profile.groupId, profile.displayName)
+            val missingPhotoPermForImageOnly = wantImageCapture &&
+                !wantCooldownFollowUpCheck &&
+                !WeChatMediaStoreReader.hasReadMediaPermission(applicationContext)
+            when {
+                missingPhotoPermForImageOnly -> {
+                    LogRepository.info(
+                        "引用识图跳过 [${profile.displayName}]：未授予相册读取权限（READ_MEDIA_IMAGES）"
+                    )
+                    if (QuotedImageHelper.looksLikeDirectImageRequest(cleanPrompt)) {
+                        sendViaDispatchQueue(
+                            profile.groupId,
+                            profile.displayName,
+                            replyChannel,
+                            "当前手机端尚未授予相册读取权限，暂时无法读取你引用的图片，请机主在 App「配置 → 触发与联网」中授予相册权限后再试。"
+                        )
+                        return
+                    }
+                }
+
+                !WeChatAccessibilityService.isConnected.value || captureIntent == null -> {
+                    LogRepository.info(
+                        "引用检查跳过 [${profile.displayName}]：无障碍服务未连接或缺少群跳转 Intent"
+                    )
+                }
+
+                else -> {
+                    val locatorModel = config.fastModelName.trim().ifEmpty { effectiveModel }
+                    val bubbleHint = cleanPrompt.ifBlank { rawMessageContent }
+                    val inspectReason = buildList {
+                        if (wantImageCapture) add("识图")
+                        if (wantCooldownFollowUpCheck) add("冷却追问检测")
+                    }.joinToString("+")
+                    LogRepository.info(
+                        "启动无障碍引用检查 [${profile.displayName}]（$inspectReason · 裸@=$isBareMention, 冷却=$isSessionCooledDown · 定位模型=$locatorModel）..."
+                    )
+                    val captureOutcome = WeChatAccessibilityService.inspectAndCaptureQuoteViaUi(
+                        groupName = profile.displayName,
+                        contentIntent = captureIntent,
+                        fallbackIntentProvider = {
+                            GlobalReplyCoordinator.getLatestContentIntent(profile.groupId, profile.displayName)
+                        },
+                        allowImageSave = config.quotedImageVisionEnabled,
+                        chatQuoteInspector = { chatShot, w, h ->
+                            inspectChatQuoteWithVision(
+                                config = config,
+                                locatorModel = locatorModel,
+                                screenshot = chatShot,
+                                prompt = QuotedImageHelper.buildInspectChatQuotePrompt(
+                                    sender = sender,
+                                    promptSnippet = bubbleHint,
+                                    screenWidth = w,
+                                    screenHeight = h,
+                                    isBareMention = isBareMention
+                                ),
+                                stageLabel = "聊天引用识别[${profile.displayName}]"
+                            )
+                        },
+                        viewerSaveLocator = { viewerShot, w, h ->
+                            locateUiPointWithVision(
+                                config = config,
+                                locatorModel = locatorModel,
+                                screenshot = viewerShot,
+                                prompt = QuotedImageHelper.buildLocateViewerSaveButtonPrompt(w, h),
+                                parser = QuotedImageHelper::parseViewerSaveButtonResult,
+                                stageLabel = "看图器保存键定位[${profile.displayName}]"
+                            )
+                        }
+                    )
+                    when (captureOutcome) {
+                        is WeChatAccessibilityService.QuotedImageCaptureResult.Captured -> {
+                            val saved = captureOutcome.savedImage
+                            val sec = String.format(Locale.US, "%.1f", captureOutcome.elapsedMs / 1000.0)
+                            val sizeKb = (saved.fileSizeBytes / 1024).coerceAtLeast(1)
+                            capturedImages = listOf(saved.attachment)
+                            capturedImageSummary = "${saved.attachment.width}x${saved.attachment.height}"
+                            LogRepository.success(
+                                "引用原图读取成功 [${profile.displayName}]: ${saved.displayName} (${saved.attachment.width}x${saved.attachment.height}, ${sizeKb}KB, ${sec}s)"
+                            )
+                        }
+
+                        is WeChatAccessibilityService.QuotedImageCaptureResult.QuotedTextFound -> {
+                            val sec = String.format(Locale.US, "%.1f", captureOutcome.elapsedMs / 1000.0)
+                            effectiveIsQuoteReply = true
+                            effectiveQuotedContent = if (captureOutcome.quotedAuthor.isNotBlank()) {
+                                "${captureOutcome.quotedAuthor}: ${captureOutcome.quotedSnippet}"
+                            } else {
+                                captureOutcome.quotedSnippet
+                            }
+                            val botMatch = MemoryProfileRepository.findSessionMatchingBotReply(
+                                groupId = profile.groupId,
+                                quotedText = captureOutcome.quotedSnippet
+                            )
+                            if (botMatch != null) {
+                                effectiveFollowUpToBot = true
+                                effectiveReviveSessionId = botMatch.sessionId
+                                LogRepository.success(
+                                    "识别到引用机器人回复追问 [${profile.displayName}] -> 命中 Session#e${botMatch.epoch}（${sec}s）"
+                                )
+                            } else {
+                                LogRepository.info(
+                                    "识别到引用文字 [${profile.displayName}]（非机器人历史回复，已补充引用原文 · ${sec}s）"
+                                )
+                            }
+                        }
+
+                        is WeChatAccessibilityService.QuotedImageCaptureResult.NotAQuotedImage -> {
+                            LogRepository.info(
+                                "未检测到引用块 [${profile.displayName}]（${captureOutcome.reason}），按常规消息继续"
+                            )
+                            if (wantImageCapture && QuotedImageHelper.looksLikeDirectImageRequest(cleanPrompt)) {
+                                visionSystemNote = "<vision_note>\n" +
+                                    "系统已检查群聊界面，但未在该消息下方发现「引用图片」缩略图。\n" +
+                                    "当前仅支持「长按引用目标图片 + @我」的方式读图。如果群友是在让你查看某张具体图片，请简明礼貌地请对方长按引用那张图片再 @ 你，严禁凭空猜测或编造图片内容。\n" +
+                                    "</vision_note>"
+                            }
+                        }
+
+                        is WeChatAccessibilityService.QuotedImageCaptureResult.Failed -> {
+                            if (wantImageCapture && QuotedImageHelper.looksLikeDirectImageRequest(cleanPrompt)) {
+                                LogRepository.error(
+                                    "引用图片读取失败 [${profile.displayName}]: ${captureOutcome.reason}"
+                                )
+                                sendViaDispatchQueue(
+                                    profile.groupId,
+                                    profile.displayName,
+                                    replyChannel,
+                                    "刚才尝试保存并读取你引用的图片未成功（${captureOutcome.reason}），麻烦确认图片已加载或重新引用后再 @ 我试一次。"
+                                )
+                                return
+                            } else {
+                                LogRepository.info(
+                                    "无障碍引用检查未完成 [${profile.displayName}]（${captureOutcome.reason}），按常规文本继续"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage B: Acquire warm session (<= 5 min), rotate to a clean session after 5-min cooldown,
+        // or revive the exact cooled/archived session if the user quoted one of our replies!
         val acquired = MemoryProfileRepository.acquireOrRotateSession(
             groupId = profile.groupId,
             modelName = effectiveModel,
             profileFingerprint = fingerprint,
             maxTokens = sessionMaxTokens,
             maxRounds = sessionMaxRounds,
+            isFollowUpToBot = effectiveFollowUpToBot,
+            reviveSessionId = effectiveReviveSessionId,
             buildFrozenSystemPrompt = { nextEpoch, handoffSummary ->
                 val initRuntime = buildRuntimeContext(
                     config = config,
@@ -728,18 +980,25 @@ class WeChatNotificationService : NotificationListenerService() {
         )
 
         val session = acquired.session
+        if (acquired.revivedFromCooldown && !acquired.revivalReason.isNullOrBlank()) {
+            LogRepository.success("追问复用记忆 [${profile.displayName}] -> ${acquired.revivalReason}")
+        }
         if (acquired.rotatedFromPrevious) {
             val handoffNote = if (session.handoffSummary.isNotBlank()) "，已承接交接摘要" else ""
             LogRepository.info(
                 "会话纪元轮换 [${profile.displayName}] -> Session#e${session.epoch}（${acquired.rotationReason}$handoffNote）"
             )
             if (acquired.previousSessionId != null && profile.longTermEnabled) {
-                compactSessionInBackground(
-                    profile = profile,
-                    closingSessionId = acquired.previousSessionId,
-                    closeAfterCompaction = false,
-                    reason = acquired.rotationReason ?: "旧会话轮换归档"
-                )
+                val prevMsgs = MemoryProfileRepository.getSessionMessages(acquired.previousSessionId)
+                // Only spend a background L3 summary LLM call if the rotated session had >= 2 rounds.
+                if (prevMsgs.size >= 4) {
+                    compactSessionInBackground(
+                        profile = profile,
+                        closingSessionId = acquired.previousSessionId,
+                        closeAfterCompaction = false,
+                        reason = acquired.rotationReason ?: "旧会话轮换归档"
+                    )
+                }
             }
         }
 
@@ -764,7 +1023,7 @@ class WeChatNotificationService : NotificationListenerService() {
 
         val preDocIds = WikiDisclosureRouter.selectPreDisclosureDocs(
             prompt = cleanPrompt,
-            quotedContent = quotedContent,
+            quotedContent = effectiveQuotedContent,
             longTermEnabled = profile.longTermEnabled,
             longTermMemory = profile.longTermMemory,
             alreadyDisclosed = session.disclosedDocs
@@ -774,7 +1033,7 @@ class WeChatNotificationService : NotificationListenerService() {
         // Optional Zero-RTT pre-fetch for explicit URL Summary ("总结 https://...").
         // Web search is now handled natively on the model/server side via web_search_options (no local RSS hop).
         val autoUrl = if (config.urlFetchEnabled) {
-            ToolProtocolParser.detectAutoUrlToFetch(cleanPrompt, quotedContent)
+            ToolProtocolParser.detectAutoUrlToFetch(cleanPrompt, effectiveQuotedContent)
         } else {
             null
         }
@@ -784,7 +1043,7 @@ class WeChatNotificationService : NotificationListenerService() {
             null
         }
 
-        val isScheduleIntent = ToolProtocolParser.looksLikeScheduleCreationRequest(cleanPrompt, quotedContent)
+        val isScheduleIntent = ToolProtocolParser.looksLikeScheduleCreationRequest(cleanPrompt, effectiveQuotedContent)
         val toolHintBlock = if (isScheduleIntent) {
             buildString {
                 append("<tool_hint>\n")
@@ -800,24 +1059,47 @@ class WeChatNotificationService : NotificationListenerService() {
             null
         }
 
-        val assembled = PromptAssembler.assembleSessionTurn(
+        val assembledBase = PromptAssembler.assembleSessionTurn(
             session = session,
             sessionHistory = acquired.historyMessages,
             ambientDelta = ambientDelta,
             preDisclosedDocs = preDisclosedDocs,
             currentSender = sender,
             currentPrompt = cleanPrompt,
-            quotedContent = quotedContent,
-            isQuoteReply = isQuoteReply,
+            quotedContent = effectiveQuotedContent,
+            isQuoteReply = effectiveIsQuoteReply,
             isBareMention = isBareMention,
             preSearchBlock = null,
             preUrlBlock = preUrlBlock,
             toolHintBlock = toolHintBlock
         )
+        val assembled = when {
+            capturedImages.isNotEmpty() -> {
+                val sizeLabel = capturedImageSummary ?: "原图"
+                val speaker = sender.trim().ifEmpty { "群成员" }
+                val imgInstruction = if (isBareMention || cleanPrompt.isBlank()) {
+                    "[$speaker] 引用了一张图片（$sizeLabel）并 @ 了你（未附加其他文字）。请直接查看附带的原始图片，准确识别图中的主体、品牌/品名、关键文字或核心内容，结合群内近期上下文（如有）给出清晰、直接、有帮助的解答；严禁编造图中未出现的内容。"
+                } else {
+                    "${assembledBase.currentUserMessage}\n\n（已附带群友引用的原始图片 $sizeLabel，请直接基于图片内容准确回答，如涉及瓶标/文字/数据等细节请如实提取并可结合联网核实，严禁编造图中未出现的内容。）"
+                }
+                assembledBase.copy(currentUserMessage = imgInstruction)
+            }
+
+            !visionSystemNote.isNullOrBlank() -> {
+                assembledBase.copy(
+                    currentUserMessage = "$visionSystemNote\n\n${assembledBase.currentUserMessage}"
+                )
+            }
+
+            else -> assembledBase
+        }
 
         val turnStartMs = System.currentTimeMillis()
         val fastModel = config.fastModelName.trim()
-        val smartRoutingActive = config.isSmartRoutingActive(effectiveModel)
+        val smartRoutingActive = config.isSmartRoutingActive(effectiveModel) &&
+            capturedImages.isEmpty() &&
+            visionSystemNote.isNullOrBlank() &&
+            !acquired.revivedFromCooldown
         val deepAckActive = config.isDeepHoldingAckActive(effectiveModel) &&
             (replyChannel is ReplyChannel.AccessibilityFallback || WeChatAccessibilityService.isConnected.value)
 
@@ -825,7 +1107,7 @@ class WeChatNotificationService : NotificationListenerService() {
         if (smartRoutingActive) {
             val initialLane = ModelOrchestrator.decideInitialLane(
                 prompt = cleanPrompt,
-                quotedContent = quotedContent,
+                quotedContent = effectiveQuotedContent,
                 preDisclosedDocIds = preDocIds,
                 hasAutoUrl = autoUrl != null,
                 isScheduleIntent = isScheduleIntent
@@ -843,8 +1125,8 @@ class WeChatNotificationService : NotificationListenerService() {
                     ambientTail = ambientDelta.takeLast(4),
                     sender = sender,
                     cleanPrompt = cleanPrompt,
-                    quotedContent = quotedContent,
-                    isQuoteReply = isQuoteReply,
+                    quotedContent = effectiveQuotedContent,
+                    isQuoteReply = effectiveIsQuoteReply,
                     isBareMention = isBareMention,
                     hasRecentContext = ambientDelta.isNotEmpty() || acquired.historyMessages.isNotEmpty()
                 )
@@ -890,8 +1172,8 @@ class WeChatNotificationService : NotificationListenerService() {
                                 )
                                 val storedUserText = buildStoredUserTurnText(
                                     cleanPrompt = cleanPrompt,
-                                    quotedContent = quotedContent,
-                                    isQuoteReply = isQuoteReply,
+                                    quotedContent = effectiveQuotedContent,
+                                    isQuoteReply = effectiveIsQuoteReply,
                                     isBareMention = isBareMention
                                 )
                                 val newLastAmbientId = ambientDelta.lastOrNull()?.id ?: session.lastAmbientId
@@ -946,6 +1228,8 @@ class WeChatNotificationService : NotificationListenerService() {
         }
 
         val discloseLabel = buildList {
+            if (acquired.revivedFromCooldown) add("追问复活")
+            if (capturedImages.isNotEmpty()) add("引用原图:${capturedImageSummary ?: "1张"}")
             if (preDocIds.isNotEmpty()) add("Wiki:${preDocIds.joinToString(",")}")
             if (config.webSearchEnabled) add("模型侧联网")
             if (autoUrl != null) add("预抓网页")
@@ -973,6 +1257,7 @@ class WeChatNotificationService : NotificationListenerService() {
                         sender = sender,
                         effectiveConfig = effectiveConfig,
                         assembled = assembled,
+                        userImages = capturedImages,
                         preDocIds = preDocIds,
                         runtime = runtime
                     )
@@ -989,14 +1274,19 @@ class WeChatNotificationService : NotificationListenerService() {
                             groupName = profile.displayName,
                             sender = sender,
                             cleanPrompt = cleanPrompt,
-                            quotedContent = quotedContent,
-                            isQuoteReply = isQuoteReply,
-                            isBareMention = isBareMention
+                            quotedContent = effectiveQuotedContent,
+                            isQuoteReply = effectiveIsQuoteReply,
+                            isBareMention = isBareMention,
+                            hasCapturedImage = capturedImages.isNotEmpty()
                         )
-                        val holdDeadlineMs = maxOf(
-                            turnStartMs + ModelOrchestrator.SMART_ACK_HOLD_MS,
-                            deepStartMs + MIN_ESCALATED_DEEP_HOLD_MS
-                        )
+                        val holdDeadlineMs = if (wantImageCapture || wantCooldownFollowUpCheck) {
+                            deepStartMs + ModelOrchestrator.SMART_ACK_HOLD_MS
+                        } else {
+                            maxOf(
+                                turnStartMs + ModelOrchestrator.SMART_ACK_HOLD_MS,
+                                deepStartMs + MIN_ESCALATED_DEEP_HOLD_MS
+                            )
+                        }
                         while (!deepDeferred.isCompleted && System.currentTimeMillis() < holdDeadlineMs) {
                             delay(150L)
                         }
@@ -1069,9 +1359,13 @@ class WeChatNotificationService : NotificationListenerService() {
         }
 
         val storedUserText = buildStoredUserTurnText(
-            cleanPrompt = cleanPrompt,
-            quotedContent = quotedContent,
-            isQuoteReply = isQuoteReply,
+            cleanPrompt = if (capturedImageSummary != null) {
+                "[引用图片 $capturedImageSummary] $cleanPrompt".trim()
+            } else {
+                cleanPrompt
+            },
+            quotedContent = effectiveQuotedContent,
+            isQuoteReply = effectiveIsQuoteReply,
             isBareMention = isBareMention
         )
         val newLastAmbientId = ambientDelta.lastOrNull()?.id ?: session.lastAmbientId
@@ -1173,20 +1467,26 @@ class WeChatNotificationService : NotificationListenerService() {
         cleanPrompt: String,
         quotedContent: String?,
         isQuoteReply: Boolean,
-        isBareMention: Boolean
+        isBareMention: Boolean,
+        hasCapturedImage: Boolean = false
     ): String {
         val ackConfig = config.copy(
             modelName = fastModel,
             systemPrompt = ModelOrchestrator.buildDirectDeepAckSystemPrompt(groupName)
         )
-        val userBrief = PromptAssembler.formatCurrentUserMessage(
+        val baseBrief = PromptAssembler.formatCurrentUserMessage(
             sender = sender,
             prompt = cleanPrompt,
             quotedContent = quotedContent,
             isQuoteReply = isQuoteReply,
             isBareMention = isBareMention,
             hasRecentContext = false
-        ).take(260)
+        ).take(220)
+        val userBrief = if (hasCapturedImage) {
+            "（系统已成功读取群友引用的高清原图，主模型正在识别图片并核实信息）$baseBrief"
+        } else {
+            baseBrief
+        }
 
         val result = withTimeoutOrNull(DIRECT_ACK_LLM_TIMEOUT_MS) {
             LlmApiClient.chatCompletionWithUsage(
@@ -1208,12 +1508,101 @@ class WeChatNotificationService : NotificationListenerService() {
         val verbatimMessages: List<ChatMessage>
     )
 
+    private suspend fun inspectChatQuoteWithVision(
+        config: BotConfig,
+        locatorModel: String,
+        screenshot: ImageAttachment,
+        prompt: String,
+        stageLabel: String
+    ): ChatQuoteInspection {
+        val locatorConfig = config.copy(
+            modelName = locatorModel,
+            systemPrompt = "你是一个精准的 Android 微信 UI 视觉分析助手，只按要求输出合法的单行纯 JSON，不要附加任何解释或 Markdown 标记。"
+        )
+        val result = withTimeoutOrNull(VISION_LOCATOR_TIMEOUT_MS) {
+            LlmApiClient.chatCompletionWithUsage(
+                config = locatorConfig,
+                history = emptyList(),
+                userPrompt = prompt,
+                userImages = listOf(screenshot),
+                freshConnection = true,
+                preferHttp1 = true,
+                enableServerWebSearch = false,
+                maxAttempts = 3,
+                temperature = 0.0,
+                onRetry = { attempt, maxAttempts, reason ->
+                    LogRepository.info("$stageLabel 网络波动（$reason），正在切新连接第 $attempt/$maxAttempts 次重试...")
+                }
+            )
+        }
+        if (result == null) {
+            LogRepository.info("$stageLabel 请求超时")
+            return ChatQuoteInspection.Error("定位请求超时")
+        }
+        val raw = result.getOrElse { err ->
+            val reason = err.message ?: err.javaClass.simpleName
+            LogRepository.info("$stageLabel 未返回结果: $reason")
+            return ChatQuoteInspection.Error(reason)
+        }.content.trim()
+        if (raw.isEmpty()) {
+            LogRepository.info("$stageLabel 返回空白内容")
+            return ChatQuoteInspection.Error("定位模型返回空白")
+        }
+        val parsed = QuotedImageHelper.parseChatQuoteInspection(raw)
+        if (parsed is ChatQuoteInspection.None) {
+            LogRepository.info("$stageLabel 返回无引用块: ${raw.take(120)}")
+        }
+        return parsed
+    }
+
+    private suspend fun locateUiPointWithVision(
+        config: BotConfig,
+        locatorModel: String,
+        screenshot: ImageAttachment,
+        prompt: String,
+        parser: (String) -> NormalizedPoint?,
+        stageLabel: String
+    ): NormalizedPoint? {
+        val locatorConfig = config.copy(
+            modelName = locatorModel,
+            systemPrompt = "你是一个精准的 Android UI 视觉定位助手，只按要求输出合法的单行纯 JSON，不要附加任何解释或 Markdown 标记。"
+        )
+        val result = withTimeoutOrNull(VISION_LOCATOR_TIMEOUT_MS) {
+            LlmApiClient.chatCompletionWithUsage(
+                config = locatorConfig,
+                history = emptyList(),
+                userPrompt = prompt,
+                userImages = listOf(screenshot),
+                freshConnection = true,
+                preferHttp1 = true,
+                enableServerWebSearch = false,
+                maxAttempts = 3,
+                temperature = 0.0,
+                onRetry = { attempt, maxAttempts, reason ->
+                    LogRepository.info("$stageLabel 网络波动（$reason），正在切新连接第 $attempt/$maxAttempts 次重试...")
+                }
+            )
+        }
+        val raw = result?.getOrNull()?.content.orEmpty().trim()
+        if (raw.isEmpty()) {
+            val err = result?.exceptionOrNull()?.message ?: "定位超时或空返回"
+            LogRepository.info("$stageLabel 未返回坐标: $err")
+            return null
+        }
+        val parsed = parser(raw)
+        if (parsed == null) {
+            LogRepository.info("$stageLabel 返回未命中: ${raw.take(120)}")
+        }
+        return parsed
+    }
+
     private suspend fun executeLlmExchangeWithToolHop(
         config: BotConfig,
         profile: GroupProfile,
         sender: String,
         effectiveConfig: BotConfig,
         assembled: AssembledSessionTurn,
+        userImages: List<ImageAttachment> = emptyList(),
         preDocIds: List<String>,
         runtime: WikiRuntimeContext
     ): LlmExchangeResult? {
@@ -1221,6 +1610,7 @@ class WeChatNotificationService : NotificationListenerService() {
             config = effectiveConfig,
             history = assembled.historyMessages,
             userPrompt = assembled.currentUserMessage,
+            userImages = userImages,
             onRetry = { attempt, maxAttempts, reason ->
                 LogRepository.info(
                     "请求大模型波动 [${profile.displayName}]（$reason），正在第 $attempt/$maxAttempts 次重试..."
@@ -1889,6 +2279,8 @@ class WeChatNotificationService : NotificationListenerService() {
         private const val HOLDING_ACK_HUMAN_DELAY_MS = 600L
         private const val FAST_GATE_TIMEOUT_MS = 12_000L
         private const val DIRECT_ACK_LLM_TIMEOUT_MS = 4_200L
+        private const val VISION_LOCATOR_TIMEOUT_MS = 30_000L
+        private const val RECENT_IMAGE_AMBIENT_WINDOW_MS = 15 * 60_000L
         private const val MIN_ESCALATED_DEEP_HOLD_MS = 1_500L
         private const val MAX_REPLY_CHARS = 1800
 

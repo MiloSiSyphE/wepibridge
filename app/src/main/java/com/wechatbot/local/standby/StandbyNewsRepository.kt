@@ -27,31 +27,38 @@ data class StandbyHeadline(
     val title: String,
     val snippet: String,
     val source: String,
-    val publishedDisplay: String
+    val publishedDisplay: String,
+    val publishedAtMs: Long = 0L
 )
 
 data class StandbyNewsFeed(
     val headlines: List<StandbyHeadline>,
     val fetchedAtMs: Long,
-    val configSignature: String
+    val configSignature: String,
+    val fromCache: Boolean = false,
+    val isStaleFallback: Boolean = false
 )
 
 /**
  * Multi-source 24h live news ticker repository for OLED Standby Desk Mode.
- * Concurrently fetches Google News RSS + Bing News RSS for configured channels
- * (default: AI & Tech + Finance & Markets), cleans/deduplicates titles, and
- * interleaves channels so headlines stay varied around the clock.
+ * Fetches Google News RSS (with `when:1d` recency + topic feeds), parses up to 80 items
+ * per feed, sorts chronologically newest-first, filters stale multi-day articles,
+ * deduplicates titles, and interleaves configured channels every 30 minutes.
  */
 object StandbyNewsRepository {
 
-    private const val CACHE_TTL_MS = 15 * 60_000L
+    const val REFRESH_INTERVAL_MS = 30 * 60_000L
+    private const val CACHE_TTL_MS = REFRESH_INTERVAL_MS
+    private const val MAX_ITEMS_PER_RSS = 80
+    private const val MAX_ITEMS_PER_CHANNEL = 20
     private const val MAX_TOTAL_HEADLINES = 36
+    private const val FRESHNESS_WINDOW_MS = 36L * 60L * 60L * 1000L
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 15; Pixel) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(8, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
@@ -63,6 +70,12 @@ object StandbyNewsRepository {
         val tag: String,
         val urls: List<Pair<String, String>> // (url, defaultSource)
     )
+
+    fun lastFetchedAtMs(config: StandbyConfig): Long {
+        val cached = cachedFeed ?: return 0L
+        if (cached.configSignature != buildConfigSignature(config)) return 0L
+        return cached.fetchedAtMs
+    }
 
     suspend fun getHeadlines(
         config: StandbyConfig,
@@ -77,21 +90,26 @@ object StandbyNewsRepository {
             cached.headlines.isNotEmpty() &&
             now - cached.fetchedAtMs < CACHE_TTL_MS
         ) {
-            return Result.success(cached)
+            return Result.success(cached.copy(fromCache = true, isStaleFallback = false))
         }
+
+        // Evict idle keep-alive connections before each 30-min refresh so transparent proxies
+        // never break background refreshes with stale "connection closed" resets.
+        httpClient.connectionPool.evictAll()
 
         val specs = buildChannelSpecs(config)
         val perChannelBuckets: List<List<StandbyHeadline>> = coroutineScope {
             specs.map { spec ->
-                async { fetchChannelHeadlines(spec) }
+                async { fetchChannelHeadlines(spec, nowMs = now) }
             }.awaitAll()
         }
 
         val merged = interleaveAndDeduplicate(perChannelBuckets, maxTotal = MAX_TOTAL_HEADLINES)
         if (merged.isEmpty()) {
-            // Fall back to stale cache if available rather than blanking the desk display.
+            // Fall back to stale cache rather than blanking the desk display, but flag it so
+            // StandbyActivity retries in 3 minutes instead of waiting another 30 minutes.
             if (cached != null && cached.headlines.isNotEmpty()) {
-                return Result.success(cached)
+                return Result.success(cached.copy(fromCache = true, isStaleFallback = true))
             }
             return Result.failure(IllegalStateException("暂未拉取到最新新闻源，稍后自动重试"))
         }
@@ -99,7 +117,9 @@ object StandbyNewsRepository {
         val fresh = StandbyNewsFeed(
             headlines = merged,
             fetchedAtMs = System.currentTimeMillis(),
-            configSignature = signature
+            configSignature = signature,
+            fromCache = false,
+            isStaleFallback = false
         )
         cachedFeed = fresh
         return Result.success(fresh)
@@ -120,56 +140,51 @@ object StandbyNewsRepository {
         val selected = config.channels()
 
         if (StandbyConfig.CHANNEL_AI_TECH in selected) {
-            val aiQuery = URLEncoder.encode("人工智能 OR 大模型 OR OpenAI OR Gemini OR AI 芯片", "UTF-8")
-            val bingAiQuery = URLEncoder.encode("AI 大模型 科技 前沿", "UTF-8")
+            val aiQuery = URLEncoder.encode("(人工智能 OR 大模型 OR OpenAI OR Gemini OR 英伟达 OR AI芯片) when:1d", "UTF-8")
             specs.add(
                 ChannelSpec(
                     tag = "AI · 科技",
                     urls = listOf(
                         "https://news.google.com/rss/search?q=$aiQuery&hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews",
-                        "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews",
-                        "https://www.bing.com/news/search?q=$bingAiQuery&format=rss&mkt=zh-CN&setlang=zh-CN" to "BingNews"
+                        "https://news.google.com/rss/headlines/section/topic/TECHNOLOGY?hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews"
                     )
                 )
             )
         }
 
         if (StandbyConfig.CHANNEL_FINANCE in selected) {
-            val finQuery = URLEncoder.encode("财经 OR 美股 OR A股 OR 美联储 OR 宏观经济", "UTF-8")
-            val bingFinQuery = URLEncoder.encode("今日财经 市场要闻 股市", "UTF-8")
+            val finQuery = URLEncoder.encode("(美股 OR A股 OR 美联储 OR 央行 OR 财报 OR 港股 OR 宏观经济) when:1d", "UTF-8")
             specs.add(
                 ChannelSpec(
                     tag = "财经 · 市场",
                     urls = listOf(
-                        "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews",
                         "https://news.google.com/rss/search?q=$finQuery&hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews",
-                        "https://www.bing.com/news/search?q=$bingFinQuery&format=rss&mkt=zh-CN&setlang=zh-CN" to "BingNews"
+                        "https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews"
                     )
                 )
             )
         }
 
         if (StandbyConfig.CHANNEL_WORLD in selected) {
-            val bingWorldQuery = URLEncoder.encode("全球热点 要闻", "UTF-8")
+            val worldQuery = URLEncoder.encode("(国际要闻 OR 全球热点 OR 地缘政治) when:1d", "UTF-8")
             specs.add(
                 ChannelSpec(
                     tag = "全球 · 热点",
                     urls = listOf(
                         "https://news.google.com/rss?hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews",
-                        "https://www.bing.com/news/search?q=$bingWorldQuery&format=rss&mkt=zh-CN&setlang=zh-CN" to "BingNews"
+                        "https://news.google.com/rss/search?q=$worldQuery&hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews"
                     )
                 )
             )
         }
 
         for (keyword in config.customKeywordList()) {
-            val encoded = URLEncoder.encode(keyword, "UTF-8")
+            val encoded = URLEncoder.encode("$keyword when:1d", "UTF-8")
             specs.add(
                 ChannelSpec(
                     tag = keyword.take(10),
                     urls = listOf(
-                        "https://news.google.com/rss/search?q=$encoded&hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews",
-                        "https://www.bing.com/news/search?q=$encoded&format=rss&mkt=zh-CN&setlang=zh-CN" to "BingNews"
+                        "https://news.google.com/rss/search?q=$encoded&hl=zh-CN&gl=CN&ceid=CN:zh-Hans" to "GoogleNews"
                     )
                 )
             )
@@ -178,40 +193,69 @@ object StandbyNewsRepository {
         return specs
     }
 
-    private suspend fun fetchChannelHeadlines(spec: ChannelSpec): List<StandbyHeadline> = coroutineScope {
+    private suspend fun fetchChannelHeadlines(
+        spec: ChannelSpec,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<StandbyHeadline> = coroutineScope {
         val rawLists: List<List<WebSearchItem>> = spec.urls.map { (url, defaultSource) ->
             async {
-                executeGet(url)
-                    .map { xml -> WebSearchClient.parseRssItems(xml, defaultSource = defaultSource, maxItems = 10) }
+                executeGetWithRetry(url)
+                    .map { xml -> WebSearchClient.parseRssItems(xml, defaultSource = defaultSource, maxItems = MAX_ITEMS_PER_RSS) }
                     .getOrDefault(emptyList())
             }
         }.awaitAll()
 
-        val result = ArrayList<StandbyHeadline>()
-        val seen = HashSet<String>()
+        val allParsed = ArrayList<StandbyHeadline>()
         for (items in rawLists) {
             for (item in items) {
                 val (cleanedTitle, cleanedSource) = cleanHeadlineAndSource(item.title, item.source)
                 if (cleanedTitle.length < 4) continue
-                val key = normalizeTitleKey(cleanedTitle)
-                if (key.isEmpty() || !seen.add(key)) continue
+                val pubMs = parsePublishedAtMs(item.publishedAt)
                 val cleanSnippet = item.snippet
                     .trim()
                     .takeIf { it.isNotEmpty() && !it.equals(cleanedTitle, ignoreCase = true) }
                     ?.take(120)
                     .orEmpty()
-                result.add(
+                allParsed.add(
                     StandbyHeadline(
                         channelTag = spec.tag,
                         title = cleanedTitle,
                         snippet = cleanSnippet,
                         source = cleanedSource,
-                        publishedDisplay = formatPublishedTime(item.publishedAt)
+                        publishedDisplay = formatPublishedTime(item.publishedAt),
+                        publishedAtMs = pubMs
                     )
                 )
             }
         }
-        result
+        rankAndFilterChannelHeadlines(allParsed, nowMs = nowMs, maxItems = MAX_ITEMS_PER_CHANNEL)
+    }
+
+    /**
+     * Sorts headlines strictly newest-first by [StandbyHeadline.publishedAtMs], prefers items
+     * published within the recent 36h window (falling back to older items only if none are fresh),
+     * and deduplicates near-identical titles.
+     */
+    internal fun rankAndFilterChannelHeadlines(
+        rawHeadlines: List<StandbyHeadline>,
+        nowMs: Long = System.currentTimeMillis(),
+        maxItems: Int = MAX_ITEMS_PER_CHANNEL
+    ): List<StandbyHeadline> {
+        if (rawHeadlines.isEmpty() || maxItems <= 0) return emptyList()
+        val cutoff = nowMs - FRESHNESS_WINDOW_MS
+        val freshOnly = rawHeadlines.filter { it.publishedAtMs >= cutoff }
+        val pool = if (freshOnly.size >= 4) freshOnly else rawHeadlines
+
+        val sorted = pool.sortedByDescending { it.publishedAtMs }
+        val result = ArrayList<StandbyHeadline>(minOf(maxItems, sorted.size))
+        val seen = HashSet<String>()
+        for (headline in sorted) {
+            val key = normalizeTitleKey(headline.title)
+            if (key.isEmpty() || !seen.add(key)) continue
+            result.add(headline)
+            if (result.size >= maxItems) break
+        }
+        return result
     }
 
     internal fun cleanHeadlineAndSource(rawTitle: String, rawSource: String): Pair<String, String> {
@@ -265,9 +309,9 @@ object StandbyNewsRepository {
         return result
     }
 
-    internal fun formatPublishedTime(rawPubDate: String): String {
+    internal fun parsePublishedAtMs(rawPubDate: String): Long {
         val trimmed = rawPubDate.trim()
-        if (trimmed.isEmpty()) return ""
+        if (trimmed.isEmpty()) return 0L
         val candidates = listOf(
             trimmed,
             if (!trimmed.endsWith("GMT") && !trimmed.endsWith("UTC") && !trimmed.contains("+")) "$trimmed GMT" else trimmed
@@ -275,14 +319,21 @@ object StandbyNewsRepository {
         for (candidate in candidates) {
             try {
                 val zdt = ZonedDateTime.parse(candidate, DateTimeFormatter.RFC_1123_DATE_TIME)
-                val localMillis = zdt.toInstant().toEpochMilli()
-                val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
-                return fmt.format(Date(localMillis))
+                return zdt.toInstant().toEpochMilli()
             } catch (_: Exception) {
                 // Try next format
             }
         }
-        return trimmed.take(16)
+        return 0L
+    }
+
+    internal fun formatPublishedTime(rawPubDate: String): String {
+        val ms = parsePublishedAtMs(rawPubDate)
+        if (ms > 0L) {
+            val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+            return fmt.format(Date(ms))
+        }
+        return rawPubDate.trim().take(16)
     }
 
     private fun normalizeTitleKey(title: String): String {
@@ -291,16 +342,26 @@ object StandbyNewsRepository {
             .take(26)
     }
 
-    private suspend fun executeGet(url: String): Result<String> {
-        val request = Request.Builder()
+    private suspend fun executeGetWithRetry(url: String): Result<String> {
+        val first = executeGet(url, forceClose = false)
+        if (first.isSuccess) return first
+        httpClient.connectionPool.evictAll()
+        return executeGet(url, forceClose = true)
+    }
+
+    private suspend fun executeGet(url: String, forceClose: Boolean): Result<String> {
+        val builder = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+            .header("Cache-Control", "no-cache")
             .get()
-            .build()
+        if (forceClose) {
+            builder.header("Connection", "close")
+        }
 
         return suspendCancellableCoroutine { continuation ->
-            val call = httpClient.newCall(request)
+            val call = httpClient.newCall(builder.build())
             continuation.invokeOnCancellation { call.cancel() }
 
             call.enqueue(object : Callback {

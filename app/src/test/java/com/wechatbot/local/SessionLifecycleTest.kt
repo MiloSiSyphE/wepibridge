@@ -42,7 +42,7 @@ class SessionLifecycleTest {
 
     @Test
     fun hotSessionWithinBudgetIsReusedAndLargeTokenBudgetTriggersRotation() {
-        val hotSession = makeSession(tokens = 15_000, turns = 18, idleMinutes = 20)
+        val hotSession = makeSession(tokens = 15_000, turns = 18, idleMinutes = 3)
         assertNull(
             MemoryProfileRepository.evaluateSessionRotationReason(
                 active = hotSession,
@@ -77,42 +77,67 @@ class SessionLifecycleTest {
     }
 
     @Test
-    fun coldIdleCompactionTargetsOnlyLargeIdleSessionsWhileHardTtlCatchesAll() {
-        // 65 min idle + 9K tokens -> cold-idle compaction triggers!
-        val bigIdle = makeSession(tokens = 9_000, turns = 10, idleMinutes = 65)
-        val coldReason = MemoryProfileRepository.evaluateSessionRotationReason(
-            active = bigIdle,
+    fun fiveMinuteCooldownRotatesNewTopicWhileFollowUpRevivesCooledSession() {
+        // 6 min idle + normal new topic -> cooled down, starts fresh lightweight session!
+        val cooledSession = makeSession(tokens = 3_000, turns = 4, idleMinutes = 6)
+        val cooldownReason = MemoryProfileRepository.evaluateSessionRotationReason(
+            active = cooledSession,
             profileFingerprint = "fp-1",
             maxTokens = 24_000,
             maxRounds = 40,
+            isFollowUpToBot = false,
             nowMs = baseNow
         )
-        assertNotNull(coldReason)
-        assertTrue(coldReason!!.contains("冷却压缩"))
+        assertNotNull(cooldownReason)
+        assertTrue(cooldownReason!!.contains("会话已冷却"))
 
-        // 65 min idle + 3K tokens -> small session stays alive!
-        val smallIdle = makeSession(tokens = 3_000, turns = 4, idleMinutes = 65)
+        // 45 min idle + quoting our bot message (follow-up) -> REVIVES and keeps session memory!
+        val cooledLonger = makeSession(tokens = 9_000, turns = 10, idleMinutes = 45)
         assertNull(
             MemoryProfileRepository.evaluateSessionRotationReason(
-                active = smallIdle,
+                active = cooledLonger,
                 profileFingerprint = "fp-1",
                 maxTokens = 24_000,
                 maxRounds = 40,
+                isFollowUpToBot = true,
                 nowMs = baseNow
             )
         )
 
-        // 13h idle + 3K tokens -> hard 12h idle TTL triggers!
-        val veryOld = makeSession(tokens = 3_000, turns = 4, idleMinutes = 13 * 60)
+        // 25h idle -> exceeds 24h hard revive TTL even for follow-ups.
+        val veryOld = makeSession(tokens = 3_000, turns = 4, idleMinutes = 25 * 60)
         val hardReason = MemoryProfileRepository.evaluateSessionRotationReason(
             active = veryOld,
             profileFingerprint = "fp-1",
             maxTokens = 24_000,
             maxRounds = 40,
+            isFollowUpToBot = true,
             nowMs = baseNow
         )
         assertNotNull(hardReason)
-        assertTrue(hardReason!!.contains("12小时"))
+        assertTrue(hardReason!!.contains("24小时"))
+    }
+
+    @Test
+    fun matchBotReplyCandidateFindsExactArchivedSessionForQuotedBotReply() {
+        val candidates = listOf(
+            Triple("notif:1#e4", 4, "今天上海阴有阵雨，最高 12 度。"),
+            Triple("notif:1#e2", 2, "这是日本清酒「十四代 龍泉（龙泉）」。瓶身正标右侧的金字是「十四代」，中间的黑字是「龍泉」。")
+        )
+        val hit = MemoryProfileRepository.matchBotReplyCandidate(
+            rawQuotedText = "机器人: 这是日本清酒「十四代 龍泉（龙泉）」...",
+            candidates = candidates
+        )
+        assertNotNull(hit)
+        assertEquals("notif:1#e2", hit!!.sessionId)
+        assertEquals(2, hit.epoch)
+
+        // Quoting another human's unrelated message must NOT match any bot session.
+        val miss = MemoryProfileRepository.matchBotReplyCandidate(
+            rawQuotedText = "张三: 晚上吃火锅吗",
+            candidates = candidates
+        )
+        assertNull(miss)
     }
 
     @Test

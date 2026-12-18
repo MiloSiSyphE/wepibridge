@@ -53,6 +53,9 @@ class StandbyActivity : AppCompatActivity() {
     private var cycleIndex: Int = 0
     private var lastNewsError: String? = null
     private var isFetchingNews: Boolean = false
+    private var lastFeedFetchedAtMs: Long = 0L
+    private var lastNewsAttemptAtMs: Long = 0L
+    private var lastCheckedHourOfDay: Int = -1
 
     private var hudHideJob: Job? = null
     private var slideLoopJob: Job? = null
@@ -313,17 +316,33 @@ class StandbyActivity : AppCompatActivity() {
                     }
                 }
 
-                // Periodic clock update every 10s + background 24h news refresh every 20 min.
+                // Periodic clock update every 10s + strict 30-min fresh news collection.
+                // Anchors to real feed.fetchedAtMs so brief WeChat-reply pauses never reset the 30-min clock!
                 launch {
-                    var lastFeedRefreshMs = 0L
                     while (isActive) {
                         renderClockText()
+                        val hourNow = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                        if (lastCheckedHourOfDay != hourNow) {
+                            lastCheckedHourOfDay = hourNow
+                            applyEffectiveModeAndBrightness()
+                        }
+
                         val now = System.currentTimeMillis()
-                        if (effectiveMode == StandbyConfig.MODE_NEWS_PARTICLES &&
-                            (headlines.isEmpty() || now - lastFeedRefreshMs >= NEWS_REFRESH_INTERVAL_MS)
-                        ) {
-                            lastFeedRefreshMs = now
-                            refreshNewsNow(force = false)
+                        val knownFetchedAt = maxOf(
+                            lastFeedFetchedAtMs,
+                            StandbyNewsRepository.lastFetchedAtMs(standbyConfig)
+                        )
+                        val feedExpired = knownFetchedAt == 0L ||
+                            now - knownFetchedAt >= NEWS_REFRESH_INTERVAL_MS
+                        val retryCooldownElapsed = lastNewsAttemptAtMs == 0L ||
+                            now - lastNewsAttemptAtMs >= NEWS_RETRY_AFTER_FAILURE_MS
+
+                        if (effectiveMode == StandbyConfig.MODE_NEWS_PARTICLES && !isFetchingNews) {
+                            if (headlines.isEmpty() && retryCooldownElapsed) {
+                                refreshNewsNow(force = feedExpired)
+                            } else if (feedExpired && retryCooldownElapsed) {
+                                refreshNewsNow(force = true)
+                            }
                         }
                         delay(10_000L)
                     }
@@ -335,6 +354,7 @@ class StandbyActivity : AppCompatActivity() {
     private fun refreshNewsNow(force: Boolean) {
         if (isFetchingNews) return
         isFetchingNews = true
+        lastNewsAttemptAtMs = System.currentTimeMillis()
         if (headlines.isEmpty()) {
             renderCurrentContent()
         }
@@ -342,21 +362,30 @@ class StandbyActivity : AppCompatActivity() {
             try {
                 val res = StandbyNewsRepository.getHeadlines(standbyConfig, forceRefresh = force)
                 res.onSuccess { feed ->
+                    val gotBrandNewBatch = !feed.fromCache && !feed.isStaleFallback
                     headlines = feed.headlines
-                    lastNewsError = null
-                    if (currentHeadlineIndex >= headlines.size) {
+                    lastFeedFetchedAtMs = feed.fetchedAtMs
+                    lastNewsError = if (feed.isStaleFallback) "网络波动，3 分钟后自动重试" else null
+                    if (gotBrandNewBatch || currentHeadlineIndex >= headlines.size) {
                         currentHeadlineIndex = 0
                     }
                     renderCurrentContent()
                     binding.standbyContentGroup.post {
                         applyPixelShiftPosition(animated = true)
                     }
-                    LogRepository.info(
-                        "OLED 待机新闻已加载（共 ${headlines.size} 条 · ${standbyConfig.channelsDisplaySummary()}）"
-                    )
+                    if (gotBrandNewBatch) {
+                        val newest = headlines.firstOrNull()?.publishedDisplay.orEmpty()
+                        val newestNote = if (newest.isNotEmpty()) " · 最新 $newest" else ""
+                        LogRepository.info(
+                            "OLED 待机新闻已刷新（共 ${headlines.size} 条$newestNote · 下次 30 分钟后收集）"
+                        )
+                    } else if (feed.isStaleFallback) {
+                        LogRepository.skip("OLED 待机新闻拉取暂失败，保留旧缓存并于 3 分钟后重试")
+                    }
                 }.onFailure { err ->
-                    lastNewsError = err.message ?: "网络暂不可用"
+                    lastNewsError = err.message ?: "网络暂不可用，3 分钟后重试"
                     renderCurrentContent()
+                    LogRepository.skip("OLED 待机新闻刷新失败：${err.message ?: err.javaClass.simpleName}（3 分钟后重试）")
                 }
             } finally {
                 isFetchingNews = false
@@ -489,6 +518,9 @@ class StandbyActivity : AppCompatActivity() {
             if (item.source.isNotBlank()) add(item.source)
             if (item.publishedDisplay.isNotBlank()) add(item.publishedDisplay)
             add("${(currentHeadlineIndex % list.size) + 1} / ${list.size}")
+            if (lastFeedFetchedAtMs > 0L) {
+                add("更新 ${clockFormat.format(Date(lastFeedFetchedAtMs))}")
+            }
         }
         binding.tvNewsMeta.text = metaParts.joinToString("  ·  ")
     }
@@ -559,7 +591,8 @@ class StandbyActivity : AppCompatActivity() {
         private const val KEY_HEADLINE_INDEX = "standby_headline_index"
         private const val KEY_CYCLE_INDEX = "standby_cycle_index"
 
-        private const val NEWS_REFRESH_INTERVAL_MS = 20 * 60_000L
+        private const val NEWS_REFRESH_INTERVAL_MS = StandbyNewsRepository.REFRESH_INTERVAL_MS
+        private const val NEWS_RETRY_AFTER_FAILURE_MS = 3 * 60_000L
         private const val CLOCK_DRIFT_INTERVAL_MS = 30_000L
         private const val BLACKOUT_REST_MS = 4_000L
         private const val HUD_AUTO_HIDE_MS = 4_500L

@@ -59,9 +59,43 @@ object PlainTextFormatter {
         text = hrRegex.replace(text, "")
         text = bulletDashRegex.replace(text) { m -> "${m.groupValues[1]}• " }
 
-        return text
-            .replace(multiBlankLinesRegex, "\n\n")
-            .trim()
+        return deduplicateAdjacentHalfRepeat(
+            text
+                .replace(multiBlankLinesRegex, "\n\n")
+                .trim()
+        )
+    }
+
+    /**
+     * Guards against upstream Responses-to-Chat proxies occasionally streaming two identical
+     * output blocks (e.g., commentary + final_answer) back-to-back into delta.content.
+     */
+    internal fun deduplicateAdjacentHalfRepeat(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.length < 12) return trimmed
+
+        // Case 1: Exact byte-for-byte halved repeat (e.g. "A。A。")
+        if (trimmed.length % 2 == 0) {
+            val mid = trimmed.length / 2
+            val first = trimmed.substring(0, mid)
+            val second = trimmed.substring(mid)
+            if (first == second) return first.trim()
+        }
+
+        // Case 2: Separated by whitespace/newlines (e.g. "A。\n\nA。")
+        val mid = trimmed.length / 2
+        val windowStart = (mid - 4).coerceAtLeast(6)
+        val windowEnd = (mid + 4).coerceAtMost(trimmed.length - 6)
+        for (split in windowStart..windowEnd) {
+            if (trimmed[split].isWhitespace()) {
+                val left = trimmed.substring(0, split).trim()
+                val right = trimmed.substring(split).trim()
+                if (left.length >= 6 && left == right) {
+                    return left
+                }
+            }
+        }
+        return trimmed
     }
 
     private fun convertPipeTables(input: String): String {

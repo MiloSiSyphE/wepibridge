@@ -21,6 +21,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
 import com.wechatbot.local.config.ConfigRepository
+import com.wechatbot.local.llm.ImageAttachment
 import com.wechatbot.local.log.LogRepository
 import com.wechatbot.local.standby.StandbyActivity
 import com.wechatbot.local.standby.StandbySessionController
@@ -33,6 +34,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.math.abs
 
@@ -317,7 +320,7 @@ class WeChatAccessibilityService : AccessibilityService() {
                 // cleanly exit to Home first so the target group's contentIntent routes reliably.
                 if (findAllWeChatRoots().isNotEmpty()) {
                     LogRepository.info("[$groupName] 检测到微信仍停留在前台，先退回桌面再打开目标群")
-                    exitWeChatToHome(lastStatusBarBottom)
+                    exitWeChatToHome(lastStatusBarBottom, restoreStandby = false)
                     delay(350L)
                 }
 
@@ -390,7 +393,7 @@ class WeChatAccessibilityService : AccessibilityService() {
                 LogRepository.info(
                     "[$groupName] 第 $attempt 次界面发送未成功（${lastError.message}），正在自动重试（第 ${attempt + 1}/$MAX_UI_ATTEMPTS 次）..."
                 )
-                exitWeChatToHome(lastStatusBarBottom)
+                exitWeChatToHome(lastStatusBarBottom, restoreStandby = false)
                 weChatOpened = false
                 delay(700L)
             }
@@ -498,26 +501,109 @@ class WeChatAccessibilityService : AccessibilityService() {
         LogRepository.info("[$groupName] 微信 8.0 已屏蔽节点树（节点=$totalNodes），使用手势 + 剪贴板 + 绿色发送键识别模式")
 
         val metrics = resources.displayMetrics
-        val screenWidth = metrics.widthPixels
-        val screenHeight = metrics.heightPixels
-        val navBarTop = findSystemBarEdge(weChatRoots, "android:id/navigationBarBackground", bottomEdge = false)
+        val density = metrics.density
+        var screenWidth = metrics.widthPixels
+        var screenHeight = metrics.heightPixels
+        var navBarTop = findSystemBarEdge(weChatRoots, "android:id/navigationBarBackground", bottomEdge = false)
             ?: (screenHeight - dp(24f).toInt())
 
         // 1. Focus bottom input bar FIRST (before copying to clipboard, so Pixel's bottom-left
         // clipboard preview overlay cannot intercept our tap and launch Quick Share).
+        // Inspect the bottom bar visually BEFORE tapping anything so we NEVER tap "按住 说话"
+        // in voice mode and NEVER tap the left Speaker icon in text mode.
         var imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 450L)
         if (imeTop == null) {
-            val inputTapX = screenWidth * 0.48f
-            val inputTapY = (navBarTop - dp(28f)).coerceAtLeast(statusBarBottom + dp(120f))
-            dispatchTap(inputTapX, inputTapY)
-            imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 1800L)
+            val initialBarBmp = captureScreenshotBitmap()
+            val barAnalysis = if (initialBarBmp != null) {
+                try {
+                    screenWidth = initialBarBmp.width
+                    screenHeight = initialBarBmp.height
+                    navBarTop = findSystemBarEdge(
+                        weChatRoots,
+                        "android:id/navigationBarBackground",
+                        bottomEdge = false
+                    )?.coerceAtMost(screenHeight) ?: (screenHeight - dp(24f).toInt())
+                    val probeBarY = (navBarTop - dp(28f)).coerceAtLeast(statusBarBottom + dp(120f))
+                    WeChatAccessibilityHelper.analyzeBottomBarInputMode(
+                        width = screenWidth,
+                        height = screenHeight,
+                        barCenterY = probeBarY.toInt(),
+                        density = density
+                    ) { x, y -> initialBarBmp.getPixel(x, y) }
+                } finally {
+                    initialBarBmp.recycle()
+                }
+            } else {
+                null
+            }
 
-            // If keyboard still didn't appear, WeChat may be in voice-input mode ("按住 说话").
-            if (imeTop == null) {
-                dispatchTap(dp(28f), inputTapY)
-                delay(400L)
-                dispatchTap(inputTapX, inputTapY)
-                imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 2000L)
+            val inputTapX = screenWidth * 0.48f
+            val fallbackBarY = (navBarTop - dp(28f)).coerceAtLeast(statusBarBottom + dp(120f))
+            val inputTapY = if (barAnalysis != null &&
+                barAnalysis.mode != WeChatAccessibilityHelper.BottomBarInputMode.UNKNOWN
+            ) {
+                barAnalysis.leftIconCenterY
+            } else {
+                fallbackBarY
+            }
+
+            when (barAnalysis?.mode) {
+                WeChatAccessibilityHelper.BottomBarInputMode.VOICE_HOLD_TO_TALK -> {
+                    // WeChat is in "按住 说话" voice mode: NEVER tap the center bar!
+                    // Tap ONLY the left Keyboard icon to switch back to text input first.
+                    LogRepository.info(
+                        "[$groupName] 检测到微信处于「按住 说话」语音模式（IoU=${
+                            String.format(Locale.US, "%.2f", barAnalysis.leftIconSymmetryIoU)
+                        }），先点左侧键盘键 (${barAnalysis.leftIconCenterX.toInt()},${barAnalysis.leftIconCenterY.toInt()}) 切回文字输入"
+                    )
+                    dispatchTap(barAnalysis.leftIconCenterX, barAnalysis.leftIconCenterY, durationMs = 50L)
+                    imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 1100L)
+
+                    if (imeTop == null) {
+                        val verifyBmp = captureScreenshotBitmap()
+                        val switchedMode = if (verifyBmp != null) {
+                            try {
+                                WeChatAccessibilityHelper.analyzeBottomBarInputMode(
+                                    width = verifyBmp.width,
+                                    height = verifyBmp.height,
+                                    barCenterY = inputTapY.toInt(),
+                                    density = density
+                                ) { x, y -> verifyBmp.getPixel(x, y) }.mode
+                            } finally {
+                                verifyBmp.recycle()
+                            }
+                        } else {
+                            WeChatAccessibilityHelper.BottomBarInputMode.UNKNOWN
+                        }
+
+                        if (switchedMode == WeChatAccessibilityHelper.BottomBarInputMode.VOICE_HOLD_TO_TALK) {
+                            // Still in voice mode; retry tapping the Keyboard icon once, never tap "按住 说话".
+                            dispatchTap(barAnalysis.leftIconCenterX, barAnalysis.leftIconCenterY, durationMs = 50L)
+                            imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 1500L)
+                        } else {
+                            dispatchTap(inputTapX, inputTapY, durationMs = 50L)
+                            imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 1800L)
+                        }
+                    }
+                }
+
+                WeChatAccessibilityHelper.BottomBarInputMode.TEXT_INPUT -> {
+                    // Confirmed text mode ("可按住 转文字"): strictly forbid touching the left Speaker icon,
+                    // and use crisp 50ms taps so hold-to-voice-to-text can never be triggered.
+                    dispatchTap(inputTapX, inputTapY, durationMs = 50L)
+                    imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 1800L)
+                    if (imeTop == null) {
+                        dispatchTap(inputTapX, inputTapY, durationMs = 50L)
+                        imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 1400L)
+                    }
+                }
+
+                else -> {
+                    // Unrecognized bottom bar (e.g. transition not settled): short tap text area only,
+                    // NEVER blindly tap the left voice/keyboard toggle button.
+                    dispatchTap(inputTapX, inputTapY, durationMs = 50L)
+                    imeTop = waitForStableImeTop(statusBarBottom, screenHeight, timeoutMs = 1800L)
+                }
             }
         }
 
@@ -568,21 +654,26 @@ class WeChatAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Attempt C: Long-press near left cursor of WeChat's input bar and tap "粘贴".
+        // Attempt C: Re-emit clipboard entry to refresh Gboard's top suggestion strip and retry
+        // clipboard panel WITHOUT long-pressing WeChat's "可按住 转文字" input box (long-pressing
+        // an empty WeChat 8.0 input box triggers voice-to-text recording!).
         if (sendButton == null) {
-            val liveImeTop = readLiveImeTop(statusBarBottom, screenHeight) ?: imeTop
-            val liveInputBarY = (liveImeTop - dp(26f)).coerceAtLeast(statusBarBottom + dp(80f))
-            val cursorX = dp(86f).coerceAtMost(screenWidth * 0.30f)
-            dispatchTap(cursorX, liveInputBarY, durationMs = 700L)
-            delay(450L)
-            val clickedPasteNode = clickPasteInAnyWindow()
-            if (!clickedPasteNode) {
-                dispatchTap(
-                    cursorX + dp(8f),
-                    (liveInputBarY - dp(44f)).coerceAtLeast(statusBarBottom + dp(20f))
-                )
+            copyToClipboard(replyText)
+            delay(350L)
+            if (waitAndPasteFromImeSuggestionStrip(replyText, timeoutMs = 1400L)) {
+                sendButton = waitForGreenSendButton(statusBarBottom, screenWidth, screenHeight)
             }
-            sendButton = waitForGreenSendButton(statusBarBottom, screenWidth, screenHeight)
+            if (sendButton == null) {
+                val retryIme = findImeWindow()
+                if (retryIme != null) {
+                    val pastedRetry = tryPasteFromImeClipboardPanel(retryIme, replyText) { labels ->
+                        menuDiagnostic = labels
+                    }
+                    if (pastedRetry) {
+                        sendButton = waitForGreenSendButton(statusBarBottom, screenWidth, screenHeight)
+                    }
+                }
+            }
         }
 
         if (sendButton == null) {
@@ -653,7 +744,10 @@ class WeChatAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun exitWeChatToHome(statusBarBottom: Int) {
+    private suspend fun exitWeChatToHome(
+        statusBarBottom: Int,
+        restoreStandby: Boolean = true
+    ) {
         // Tap WeChat's top-left back arrow to exit ChattingMainUI even while Gboard is open.
         dispatchTap(dp(28f), statusBarBottom + dp(24f))
         delay(450L)
@@ -666,7 +760,9 @@ class WeChatAccessibilityService : AccessibilityService() {
         }
         performGlobalAction(GLOBAL_ACTION_HOME)
         waitUntilWeChatLeavesForeground(timeoutMs = 1200L)
-        maybeRestoreStandbyScreen()
+        if (restoreStandby) {
+            maybeRestoreStandbyScreen()
+        }
     }
 
     private suspend fun waitUntilWeChatLeavesForeground(timeoutMs: Long) {
@@ -1001,8 +1097,447 @@ class WeChatAccessibilityService : AccessibilityService() {
 
     private fun dp(value: Float): Float = value * resources.displayMetrics.density
 
+    private fun loadCachedViewerSavePoint(width: Int, height: Int): NormalizedPoint? {
+        val key = QuotedImageHelper.formatCachedSaveButtonKey(width, height)
+        viewerSavePointCache[key]?.let { return it }
+        return try {
+            val prefs = applicationContext.getSharedPreferences(VIEWER_CACHE_PREFS, Context.MODE_PRIVATE)
+            val decoded = QuotedImageHelper.decodeCachedSavePoint(prefs.getString(key, null))
+            if (decoded != null) {
+                viewerSavePointCache[key] = decoded
+            }
+            decoded
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun storeCachedViewerSavePoint(width: Int, height: Int, point: NormalizedPoint) {
+        val key = QuotedImageHelper.formatCachedSaveButtonKey(width, height)
+        viewerSavePointCache[key] = point
+        try {
+            applicationContext.getSharedPreferences(VIEWER_CACHE_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(key, QuotedImageHelper.encodeCachedSavePoint(point))
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun isDifferentFromChat(chatBitmap: Bitmap?, currentBitmap: Bitmap?): Boolean {
+        if (chatBitmap == null || currentBitmap == null) return true
+        if (chatBitmap.isRecycled || currentBitmap.isRecycled) return true
+        if (chatBitmap.width != currentBitmap.width || chatBitmap.height != currentBitmap.height) {
+            return true
+        }
+        return QuotedImageHelper.hasScreenTransitioned(
+            width = chatBitmap.width,
+            height = chatBitmap.height,
+            pixelA = { x, y -> chatBitmap.getPixel(x, y) },
+            pixelB = { x, y -> currentBitmap.getPixel(x, y) }
+        )
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun reopenQuotedImageAndTapSave(
+        groupName: String,
+        chatBitmap: Bitmap,
+        initialTapX: Float,
+        initialTapY: Float,
+        saveX: Float,
+        saveY: Float,
+        reasonLog: String,
+        chatQuoteInspector: suspend (chatShot: ImageAttachment, screenWidth: Int, screenHeight: Int) -> ChatQuoteInspection,
+        onViewerStateChanged: (Boolean) -> Unit
+    ): SavedWeChatImage? {
+        // 1. Ensure we are cleanly back on the chat page before re-tapping the quoted thumbnail.
+        val checkBeforeBack = captureScreenshotBitmap()
+        val currentlyInViewer = try {
+            isDifferentFromChat(chatBitmap, checkBeforeBack)
+        } finally {
+            checkBeforeBack?.recycle()
+        }
+        if (currentlyInViewer) {
+            performGlobalAction(GLOBAL_ACTION_BACK)
+            onViewerStateChanged(false)
+            delay(550L)
+        } else {
+            onViewerStateChanged(false)
+        }
+
+        // 2. Verify whether the quoted thumbnail stayed in place (or re-locate if new chatter scrolled it).
+        var activeTapX = initialTapX
+        var activeTapY = initialTapY
+        val reopenChatBitmap = captureScreenshotBitmap()
+        if (reopenChatBitmap != null) {
+            try {
+                if (reopenChatBitmap.width == chatBitmap.width &&
+                    reopenChatBitmap.height == chatBitmap.height
+                ) {
+                    val thumbPatchDiff = QuotedImageHelper.computeRegionDiffRatio(
+                        width = chatBitmap.width,
+                        height = chatBitmap.height,
+                        left = initialTapX.toInt() - 60,
+                        top = initialTapY.toInt() - 60,
+                        right = initialTapX.toInt() + 60,
+                        bottom = initialTapY.toInt() + 60,
+                        step = 3,
+                        pixelThreshold = 45,
+                        pixelA = { x, y -> chatBitmap.getPixel(x, y) },
+                        pixelB = { x, y -> reopenChatBitmap.getPixel(x, y) }
+                    )
+                    if (thumbPatchDiff >= 0.22f) {
+                        LogRepository.info("[$groupName] 检测到群聊画面发生滚动，重新定位引用缩略图位置...")
+                        val freshShot = WeChatMediaStoreReader.encodeBitmapForLocator(reopenChatBitmap)
+                        val refreshed = chatQuoteInspector(
+                            freshShot,
+                            reopenChatBitmap.width,
+                            reopenChatBitmap.height
+                        )
+                        if (refreshed is ChatQuoteInspection.QuotedImage) {
+                            val (rx, ry) = refreshed.point.toPixelCoords(
+                                reopenChatBitmap.width,
+                                reopenChatBitmap.height
+                            )
+                            activeTapX = rx
+                            activeTapY = ry
+                        }
+                    }
+                }
+            } finally {
+                reopenChatBitmap.recycle()
+            }
+        }
+
+        // 3. Re-open the full-screen viewer with a fresh toolbar timer and tap Save IMMEDIATELY (0ms LLM delay).
+        val freshBeforeMaxId = WeChatMediaStoreReader.queryLatestImageId(this)
+        LogRepository.info(
+            "[$groupName] $reasonLog，重新点开引用图 (${activeTapX.toInt()},${activeTapY.toInt()}) 后立即点击保存键 (${saveX.toInt()},${saveY.toInt()})"
+        )
+        if (!dispatchTap(activeTapX, activeTapY)) {
+            return null
+        }
+        onViewerStateChanged(true)
+        delay(1050L)
+
+        val reopenViewerCheck = captureScreenshotBitmap()
+        val reopenedViewer = try {
+            isDifferentFromChat(chatBitmap, reopenViewerCheck)
+        } finally {
+            reopenViewerCheck?.recycle()
+        }
+        if (!reopenedViewer) {
+            LogRepository.info("[$groupName] 重开看图器未切换画面，补点引用缩略图一次...")
+            if (!dispatchTap(activeTapX, activeTapY)) {
+                onViewerStateChanged(false)
+                return null
+            }
+            delay(1050L)
+        }
+
+        if (!dispatchTap(saveX, saveY)) {
+            return null
+        }
+        return WeChatMediaStoreReader.awaitAndReadNewWeiXinImage(
+            context = this,
+            beforeMaxId = freshBeforeMaxId,
+            timeoutMs = 5_500L
+        )
+    }
+
+    private suspend fun executeInspectAndCaptureQuote(
+        groupName: String,
+        contentIntent: PendingIntent,
+        fallbackIntentProvider: () -> PendingIntent?,
+        allowImageSave: Boolean,
+        chatQuoteInspector: suspend (chatShot: ImageAttachment, screenWidth: Int, screenHeight: Int) -> ChatQuoteInspection,
+        viewerSaveLocator: suspend (viewerShot: ImageAttachment, screenWidth: Int, screenHeight: Int) -> NormalizedPoint?
+    ): QuotedImageCaptureResult {
+        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (keyguardManager?.isKeyguardLocked == true) {
+            return QuotedImageCaptureResult.Failed("手机处于锁屏状态，无法打开微信检查引用内容")
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return QuotedImageCaptureResult.Failed("引用检查需要 Android 11+ 截屏能力")
+        }
+
+        val startMs = System.currentTimeMillis()
+        val wakeLock = acquireScreenWakeLockIfNeeded(durationMs = 60_000L)
+        var weChatOpened = false
+        var viewerMayBeOpen = false
+        var statusBarBottom = dp(44f).toInt()
+        var chatBitmap: Bitmap? = null
+        var viewerBitmap: Bitmap? = null
+
+        return try {
+            if (findAllWeChatRoots().isNotEmpty()) {
+                exitWeChatToHome(statusBarBottom, restoreStandby = false)
+                delay(350L)
+            }
+
+            val freshIntent = fallbackIntentProvider()
+            val activeIntent = freshIntent ?: contentIntent
+            try {
+                launchContentIntent(activeIntent)
+            } catch (e: PendingIntent.CanceledException) {
+                val alternateIntent = if (activeIntent === contentIntent) {
+                    fallbackIntentProvider()
+                } else {
+                    contentIntent
+                }
+                if (alternateIntent != null && alternateIntent !== activeIntent) {
+                    launchContentIntent(alternateIntent)
+                } else {
+                    return QuotedImageCaptureResult.Failed("微信通知跳转 Intent 已失效")
+                }
+            }
+
+            val weChatRoots = waitForWeChatRoots(timeoutMs = 5000L)
+            if (weChatRoots.isEmpty()) {
+                return QuotedImageCaptureResult.Failed("等待微信聊天窗口超时，未检测到微信前台界面")
+            }
+            weChatOpened = true
+            statusBarBottom = findSystemBarEdge(
+                weChatRoots,
+                "android:id/statusBarBackground",
+                bottomEdge = true
+            ) ?: statusBarBottom
+            delay(750L)
+
+            // Ensure soft keyboard is dismissed so full chat bubbles are visible.
+            if (findImeWindow() != null) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+                delay(380L)
+            }
+
+            chatBitmap = captureScreenshotBitmap()
+                ?: return QuotedImageCaptureResult.Failed("无障碍截取聊天界面失败")
+            val chatBmp = chatBitmap!!
+            val chatW = chatBmp.width
+            val chatH = chatBmp.height
+            val chatShot = WeChatMediaStoreReader.encodeBitmapForLocator(chatBmp)
+
+            val inspection = chatQuoteInspector(chatShot, chatW, chatH)
+            when (inspection) {
+                is ChatQuoteInspection.Error -> {
+                    return QuotedImageCaptureResult.Failed("视觉定位接口异常（${inspection.reason}）")
+                }
+
+                is ChatQuoteInspection.None -> {
+                    return QuotedImageCaptureResult.NotAQuotedImage("未在当前聊天页找到该消息下方的引用块")
+                }
+
+                is ChatQuoteInspection.QuotedText -> {
+                    return QuotedImageCaptureResult.QuotedTextFound(
+                        quotedAuthor = inspection.quotedAuthor,
+                        quotedSnippet = inspection.quotedSnippet,
+                        elapsedMs = System.currentTimeMillis() - startMs
+                    )
+                }
+
+                is ChatQuoteInspection.QuotedImage -> {
+                    if (!allowImageSave) {
+                        return QuotedImageCaptureResult.NotAQuotedImage("检测到引用图片但当前未开启引用识图开关")
+                    }
+                    if (!WeChatMediaStoreReader.hasReadMediaPermission(this)) {
+                        return QuotedImageCaptureResult.Failed("未授予相册读取权限（READ_MEDIA_IMAGES），无法读取微信保存的原图")
+                    }
+
+                    val quotePoint = inspection.point
+                    val (tapX, tapY) = quotePoint.toPixelCoords(chatW, chatH)
+                    val beforeMaxId = WeChatMediaStoreReader.queryLatestImageId(this)
+                    LogRepository.info(
+                        "[$groupName] 定位到引用图片缩略图 (${tapX.toInt()},${tapY.toInt()})，正在点开全屏看图器"
+                    )
+                    if (!dispatchTap(tapX, tapY)) {
+                        return QuotedImageCaptureResult.Failed("模拟点击引用图片缩略图失败")
+                    }
+                    var viewerOpenedAt = System.currentTimeMillis()
+                    viewerMayBeOpen = true
+                    delay(1050L)
+
+                    viewerBitmap = captureScreenshotBitmap()
+                        ?: return QuotedImageCaptureResult.Failed("无障碍截取全屏看图器失败")
+                    if (!isDifferentFromChat(chatBmp, viewerBitmap)) {
+                        // First tap did not open the viewer (e.g. animation bounce); retry tapping thumbnail once.
+                        LogRepository.info("[$groupName] 首次点击引用缩略图未切换画面，补点一次...")
+                        viewerBitmap?.recycle()
+                        viewerBitmap = null
+                        if (!dispatchTap(tapX, tapY)) {
+                            viewerMayBeOpen = false
+                            return QuotedImageCaptureResult.Failed("补点引用图片缩略图失败")
+                        }
+                        viewerOpenedAt = System.currentTimeMillis()
+                        delay(1050L)
+                        viewerBitmap = captureScreenshotBitmap()
+                            ?: return QuotedImageCaptureResult.Failed("无障碍截取全屏看图器失败")
+                        if (!isDifferentFromChat(chatBmp, viewerBitmap)) {
+                            viewerMayBeOpen = false
+                            return QuotedImageCaptureResult.NotAQuotedImage("点击引用区域后未进入全屏看图器")
+                        }
+                    }
+
+                    val viewerBmp = viewerBitmap!!
+                    val viewerW = viewerBmp.width
+                    val viewerH = viewerBmp.height
+
+                    // Fast path: reuse verified save-button coordinates for this exact screen size
+                    // immediately at t~1.05s while WeChat's floating toolbar is 100% fresh and visible.
+                    val cachedSavePoint = loadCachedViewerSavePoint(viewerW, viewerH)
+                    if (cachedSavePoint != null) {
+                        val (fastX, fastY) = cachedSavePoint.toPixelCoords(viewerW, viewerH)
+                        val iconVisible = QuotedImageHelper.hasBrightSaveIconPixels(
+                            width = viewerW,
+                            height = viewerH,
+                            centerX = fastX.toInt(),
+                            centerY = fastY.toInt()
+                        ) { x, y -> viewerBmp.getPixel(x, y) }
+                        if (iconVisible) {
+                            LogRepository.info(
+                                "[$groupName] 已进入看图器，命中缓存保存键 (${fastX.toInt()},${fastY.toInt()})，趁工具栏未隐藏立即点击保存"
+                            )
+                            if (dispatchTap(fastX, fastY)) {
+                                val fastSaved = WeChatMediaStoreReader.awaitAndReadNewWeiXinImage(
+                                    context = this,
+                                    beforeMaxId = beforeMaxId,
+                                    timeoutMs = 4_200L
+                                )
+                                if (fastSaved != null) {
+                                    return QuotedImageCaptureResult.Captured(
+                                        savedImage = fastSaved,
+                                        elapsedMs = System.currentTimeMillis() - startMs
+                                    )
+                                }
+                                LogRepository.info("[$groupName] 缓存保存键未触发落盘，转由视觉模型重新校准保存按钮...")
+                            }
+                        }
+                    }
+
+                    // Calibration / cold-cache path: ask vision model on the t~1.05s toolbar-visible frame.
+                    val viewerShot = WeChatMediaStoreReader.encodeBitmapForLocator(viewerBmp)
+                    val savePoint = viewerSaveLocator(viewerShot, viewerW, viewerH)
+
+                    // Check if a slow fast-path save finished landing while the vision locator was running.
+                    val lateSaved = WeChatMediaStoreReader.awaitAndReadNewWeiXinImage(
+                        context = this,
+                        beforeMaxId = beforeMaxId,
+                        timeoutMs = 100L
+                    )
+                    if (lateSaved != null) {
+                        if (savePoint != null) {
+                            storeCachedViewerSavePoint(viewerW, viewerH, savePoint)
+                        }
+                        return QuotedImageCaptureResult.Captured(
+                            savedImage = lateSaved,
+                            elapsedMs = System.currentTimeMillis() - startMs
+                        )
+                    }
+
+                    if (savePoint == null) {
+                        return QuotedImageCaptureResult.NotAQuotedImage("点开引用后未检测到微信看图器保存图标（可能引用的是纯文字而非图片）")
+                    }
+                    storeCachedViewerSavePoint(viewerW, viewerH, savePoint)
+
+                    val (saveX, saveY) = savePoint.toPixelCoords(viewerW, viewerH)
+                    val elapsedSinceOpen = System.currentTimeMillis() - viewerOpenedAt
+                    val preTapBitmap = captureScreenshotBitmap()
+                    val toolbarStillVisible = try {
+                        preTapBitmap != null &&
+                            isDifferentFromChat(chatBmp, preTapBitmap) &&
+                            preTapBitmap.width == viewerW &&
+                            preTapBitmap.height == viewerH &&
+                            QuotedImageHelper.isToolbarButtonStillVisible(
+                                width = viewerW,
+                                height = viewerH,
+                                centerX = saveX.toInt(),
+                                centerY = saveY.toInt(),
+                                pixelInitial = { x, y -> viewerBmp.getPixel(x, y) },
+                                pixelNow = { x, y -> preTapBitmap.getPixel(x, y) }
+                            )
+                    } finally {
+                        preTapBitmap?.recycle()
+                    }
+
+                    var saved: SavedWeChatImage? = null
+                    if (toolbarStillVisible && elapsedSinceOpen < TOOLBAR_SAFE_TAP_WINDOW_MS) {
+                        LogRepository.info(
+                            "[$groupName] 已进入看图器，工具栏可见，点击保存按钮 (${saveX.toInt()},${saveY.toInt()}) 并等待 Pictures/WeiXin 落盘"
+                        )
+                        if (!dispatchTap(saveX, saveY)) {
+                            return QuotedImageCaptureResult.Failed("模拟点击看图器保存按钮失败")
+                        }
+                        saved = WeChatMediaStoreReader.awaitAndReadNewWeiXinImage(
+                            context = this,
+                            beforeMaxId = beforeMaxId,
+                            timeoutMs = 5_000L
+                        )
+                    }
+
+                    if (saved == null) {
+                        val elapsedSec = String.format(Locale.US, "%.1f", elapsedSinceOpen / 1000.0)
+                        val reason = if (!toolbarStillVisible || elapsedSinceOpen >= TOOLBAR_SAFE_TAP_WINDOW_MS) {
+                            "看图器工具栏已自动隐藏（已打开 ${elapsedSec}s）"
+                        } else {
+                            "首次点击保存未检测到新相册文件"
+                        }
+                        saved = reopenQuotedImageAndTapSave(
+                            groupName = groupName,
+                            chatBitmap = chatBmp,
+                            initialTapX = tapX,
+                            initialTapY = tapY,
+                            saveX = saveX,
+                            saveY = saveY,
+                            reasonLog = reason,
+                            chatQuoteInspector = chatQuoteInspector,
+                            onViewerStateChanged = { viewerMayBeOpen = it }
+                        )
+                    }
+
+                    if (saved == null) {
+                        return QuotedImageCaptureResult.Failed("点击保存后未在 Pictures/WeiXin 检测到新图片（原图可能已过期或加载超时）")
+                    }
+
+                    QuotedImageCaptureResult.Captured(
+                        savedImage = saved,
+                        elapsedMs = System.currentTimeMillis() - startMs
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            QuotedImageCaptureResult.Failed(e.message ?: e.javaClass.simpleName)
+        } finally {
+            if (viewerMayBeOpen) {
+                val exitCheck = captureScreenshotBitmap()
+                val needBackFromViewer = try {
+                    isDifferentFromChat(chatBitmap, exitCheck)
+                } finally {
+                    exitCheck?.recycle()
+                }
+                if (needBackFromViewer) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    delay(450L)
+                }
+            }
+            if (weChatOpened) {
+                exitWeChatToHome(statusBarBottom, restoreStandby = false)
+            }
+            try {
+                if (viewerBitmap?.isRecycled == false) viewerBitmap?.recycle()
+            } catch (_: Exception) {
+            }
+            try {
+                if (chatBitmap?.isRecycled == false) chatBitmap?.recycle()
+            } catch (_: Exception) {
+            }
+            try {
+                if (wakeLock?.isHeld == true) wakeLock.release()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
-    private fun acquireScreenWakeLockIfNeeded(): PowerManager.WakeLock? {
+    private fun acquireScreenWakeLockIfNeeded(durationMs: Long = 20_000L): PowerManager.WakeLock? {
         val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return null
         if (powerManager.isInteractive) return null
         return try {
@@ -1011,7 +1546,7 @@ class WeChatAccessibilityService : AccessibilityService() {
                 "WeChatBot:AccessibilityReplyWake"
             ).apply {
                 setReferenceCounted(false)
-                acquire(20_000L)
+                acquire(durationMs)
             }
         } catch (_: Exception) {
             null
@@ -1271,11 +1806,31 @@ class WeChatAccessibilityService : AccessibilityService() {
         return result
     }
 
+    sealed class QuotedImageCaptureResult {
+        data class Captured(
+            val savedImage: SavedWeChatImage,
+            val elapsedMs: Long
+        ) : QuotedImageCaptureResult()
+
+        data class QuotedTextFound(
+            val quotedAuthor: String,
+            val quotedSnippet: String,
+            val elapsedMs: Long
+        ) : QuotedImageCaptureResult()
+
+        data class NotAQuotedImage(val reason: String) : QuotedImageCaptureResult()
+        data class Failed(val reason: String) : QuotedImageCaptureResult()
+    }
+
     companion object {
         private const val MAX_TRAVERSAL_NODES = 2000
         private const val HIDDEN_TREE_NODE_THRESHOLD = 10
         private const val MAX_UI_ATTEMPTS = 2
         private const val RECONNECT_WAIT_MS = 4000L
+        private const val TOOLBAR_SAFE_TAP_WINDOW_MS = 3_200L
+        private const val VIEWER_CACHE_PREFS = "wechatbot_ui_cache"
+
+        private val viewerSavePointCache = ConcurrentHashMap<String, NormalizedPoint>()
 
         @Volatile
         private var instance: WeChatAccessibilityService? = null
@@ -1284,6 +1839,28 @@ class WeChatAccessibilityService : AccessibilityService() {
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+        suspend fun inspectAndCaptureQuoteViaUi(
+            groupName: String,
+            contentIntent: PendingIntent,
+            fallbackIntentProvider: () -> PendingIntent? = { null },
+            allowImageSave: Boolean = true,
+            chatQuoteInspector: suspend (chatShot: ImageAttachment, screenWidth: Int, screenHeight: Int) -> ChatQuoteInspection,
+            viewerSaveLocator: suspend (viewerShot: ImageAttachment, screenWidth: Int, screenHeight: Int) -> NormalizedPoint?
+        ): QuotedImageCaptureResult {
+            return uiReplyMutex.withLock {
+                val service = waitForServiceInstance()
+                    ?: return@withLock QuotedImageCaptureResult.Failed("无障碍辅助服务未连接")
+                service.executeInspectAndCaptureQuote(
+                    groupName = groupName,
+                    contentIntent = contentIntent,
+                    fallbackIntentProvider = fallbackIntentProvider,
+                    allowImageSave = allowImageSave,
+                    chatQuoteInspector = chatQuoteInspector,
+                    viewerSaveLocator = viewerSaveLocator
+                )
+            }
+        }
 
         suspend fun sendReplyViaUi(
             groupName: String,

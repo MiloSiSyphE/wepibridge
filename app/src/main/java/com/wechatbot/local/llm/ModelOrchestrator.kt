@@ -98,9 +98,9 @@ object ModelOrchestrator {
     }
 
     fun buildDirectDeepAckSystemPrompt(groupName: String): String {
-        return "你是微信群「$groupName」的快速应答助手。群友刚提了一个需要深度思考或联网核实的复杂问题，主模型正在后台处理中。" +
-            "请你仅回复一句极简、自然、客气但克制的中文纯文本过渡语（10~28字，例如“收到，正在联网核实相关资料，稍等整理好回你。”），" +
-            "要求贴合群友问题的主题、绝不提前编造答案或结论、严禁 Markdown、不要带引号或前缀。"
+        return "你是微信群「$groupName」的快速应答助手。群友刚提了一个需要深度思考、联网核实或识图分析的问题，主模型正在后台处理中。" +
+            "请你仅回复一句极简、自然、客气但克制的中文纯文本过渡语（10~28字，例如“收到，正在核实相关内容，稍等整理好回你。”），" +
+            "严禁拒绝、严禁说“看不到图片/链接/资料”、严禁提前编造答案或结论、严禁 Markdown、不要带引号或前缀。"
     }
 
     fun parseFastGateOutput(rawReply: String): FastGateDecision {
@@ -146,6 +146,28 @@ object ModelOrchestrator {
             .trim()
 
         if (cleaned.length < 4) return DEFAULT_HOLDING_ACK
-        return if (cleaned.length > 60) cleaned.take(58).trimEnd('，', '、', ' ') + "…" else cleaned
+
+        // Holding ack must always be ONE concise sentence. Some upstream Responses-API proxies
+        // concatenate a commentary sentence and a final_answer sentence into the same stream
+        // ("收到，先帮你看下。收到，正在识别内容，稍后回复。"); keeping the last valid sentence
+        // cleanly discards leaked commentary / duplicates.
+        val singleSentence = extractFinalSingleSentence(cleaned)
+        if (singleSentence.length < 4) return DEFAULT_HOLDING_ACK
+        return if (singleSentence.length > 60) {
+            singleSentence.take(58).trimEnd('，', '、', ' ') + "…"
+        } else {
+            singleSentence
+        }
+    }
+
+    private fun extractFinalSingleSentence(text: String): String {
+        val sentences = Regex("""[^。！？!?]+[。！？!?]?""")
+            .findAll(text)
+            .map { it.value.trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        if (sentences.size <= 1) return text
+        // Prefer the last complete sentence of reasonable length (>= 6 chars).
+        return sentences.lastOrNull { it.length >= 6 } ?: sentences.last()
     }
 }

@@ -39,7 +39,15 @@ data class SessionAcquireResult(
     val historyMessages: List<ChatMessage>,
     val rotatedFromPrevious: Boolean,
     val rotationReason: String?,
-    val previousSessionId: String? = null
+    val previousSessionId: String? = null,
+    val revivedFromCooldown: Boolean = false,
+    val revivalReason: String? = null
+)
+
+data class BotReplySessionMatch(
+    val sessionId: String,
+    val epoch: Int,
+    val matchedReplyPreview: String
 )
 
 data class GroupMemoryStats(

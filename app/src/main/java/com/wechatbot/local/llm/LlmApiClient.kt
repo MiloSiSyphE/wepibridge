@@ -43,6 +43,16 @@ data class LlmUsage(
     }
 }
 
+data class ImageAttachment(
+    val mimeType: String = "image/jpeg",
+    val base64Data: String,
+    val width: Int = 0,
+    val height: Int = 0,
+    val detail: String = "high"
+) {
+    fun toDataUri(): String = "data:$mimeType;base64,$base64Data"
+}
+
 data class LlmReply(
     val content: String,
     val usage: LlmUsage = LlmUsage()
@@ -150,9 +160,12 @@ object LlmApiClient {
         config: BotConfig,
         history: List<ChatMessage>,
         userPrompt: String,
+        userImages: List<ImageAttachment> = emptyList(),
         freshConnection: Boolean = false,
+        preferHttp1: Boolean = false,
         enableServerWebSearch: Boolean = config.webSearchEnabled,
         maxAttempts: Int = MAX_CHAT_ATTEMPTS,
+        temperature: Double = 0.7,
         onRetry: ((attempt: Int, maxAttempts: Int, reason: String) -> Unit)? = null
     ): Result<LlmReply> {
         val apiKey = config.apiKey.trim()
@@ -187,13 +200,15 @@ object LlmApiClient {
                 systemPrompt = config.systemPrompt.trim(),
                 history = history,
                 userPrompt = userPrompt,
+                userImages = userImages,
                 enableStream = true,
                 includeStreamOptions = includeStreamOptions,
-                enableServerWebSearch = includeWebSearch
+                enableServerWebSearch = includeWebSearch,
+                temperature = temperature
             ).toString()
 
             val useFresh = freshConnection || attempt > 1
-            val useHttp1 = shouldUseHttp1Fallback(attempt, lastError, freshConnection)
+            val useHttp1 = preferHttp1 || shouldUseHttp1Fallback(attempt, lastError, freshConnection)
             if (useFresh) {
                 httpClient.connectionPool.evictAll()
             }
@@ -279,9 +294,11 @@ object LlmApiClient {
         systemPrompt: String,
         history: List<ChatMessage>,
         userPrompt: String,
+        userImages: List<ImageAttachment> = emptyList(),
         enableStream: Boolean = true,
         includeStreamOptions: Boolean = true,
-        enableServerWebSearch: Boolean = false
+        enableServerWebSearch: Boolean = false,
+        temperature: Double = 0.7
     ): JSONObject {
         val messagesArray = JSONArray()
         if (systemPrompt.isNotEmpty()) {
@@ -298,16 +315,44 @@ object LlmApiClient {
                     .put("content", message.content)
             )
         }
-        messagesArray.put(
-            JSONObject()
-                .put("role", "user")
-                .put("content", userPrompt)
-        )
+        if (userImages.isEmpty()) {
+            messagesArray.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("content", userPrompt)
+            )
+        } else {
+            val contentParts = JSONArray()
+            if (userPrompt.isNotEmpty()) {
+                contentParts.put(
+                    JSONObject()
+                        .put("type", "text")
+                        .put("text", userPrompt)
+                )
+            }
+            for (img in userImages) {
+                val imageUrlObj = JSONObject()
+                    .put("url", img.toDataUri())
+                if (img.detail.isNotBlank()) {
+                    imageUrlObj.put("detail", img.detail)
+                }
+                contentParts.put(
+                    JSONObject()
+                        .put("type", "image_url")
+                        .put("image_url", imageUrlObj)
+                )
+            }
+            messagesArray.put(
+                JSONObject()
+                    .put("role", "user")
+                    .put("content", contentParts)
+            )
+        }
 
         val payload = JSONObject()
             .put("model", model)
             .put("messages", messagesArray)
-            .put("temperature", 0.7)
+            .put("temperature", temperature)
         if (enableStream) {
             payload.put("stream", true)
             if (includeStreamOptions) {

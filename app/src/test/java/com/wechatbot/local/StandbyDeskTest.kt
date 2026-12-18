@@ -121,8 +121,34 @@ class StandbyDeskTest {
 
     @Test
     fun publishedTimeFormatsRfc1123Cleanly() {
-        val formatted = StandbyNewsRepository.formatPublishedTime("Wed, 16 Dec 2026 14:20:00 GMT")
+        val raw = "Wed, 16 Dec 2026 14:20:00 GMT"
+        val formatted = StandbyNewsRepository.formatPublishedTime(raw)
         assertTrue("Expected MM-dd HH:mm format, got: $formatted", formatted.matches(Regex("""\d{2}-\d{2} \d{2}:\d{2}""")))
+        assertTrue(StandbyNewsRepository.parsePublishedAtMs(raw) > 1_700_000_000_000L)
+    }
+
+    @Test
+    fun standbyNewsSortsNewestFirstDropsMultiDayStaleItemsAndUses30MinInterval() {
+        assertEquals(30L * 60_000L, StandbyNewsRepository.REFRESH_INTERVAL_MS)
+
+        val now = 1_797_518_400_000L
+        val hour = 60L * 60_000L
+        val raw = listOf(
+            StandbyHeadline("AI · 科技", "两天前旧闻标题示例", "", "媒体A", "12-15 10:00", publishedAtMs = now - 50 * hour),
+            StandbyHeadline("AI · 科技", "三小时前科技快讯示例", "", "媒体B", "12-17 19:00", publishedAtMs = now - 3 * hour),
+            StandbyHeadline("AI · 科技", "十分钟前最新头条示例", "", "媒体C", "12-17 22:40", publishedAtMs = now - 10 * 60_000L),
+            StandbyHeadline("AI · 科技", "一小时前产业新闻示例", "", "媒体D", "12-17 21:50", publishedAtMs = now - 1 * hour),
+            StandbyHeadline("AI · 科技", "五小时前行业动态示例", "", "媒体E", "12-17 17:50", publishedAtMs = now - 5 * hour),
+            StandbyHeadline("AI · 科技", "十分钟前最新头条示例！", "", "媒体F", "12-17 22:41", publishedAtMs = now - 9 * 60_000L)
+        )
+
+        val ranked = StandbyNewsRepository.rankAndFilterChannelHeadlines(raw, nowMs = now, maxItems = 10)
+        // Stale 50h item must be dropped when >=4 fresh items exist; duplicate title deduplicated; strictly newest-first.
+        assertEquals(4, ranked.size)
+        assertTrue(ranked[0].title.startsWith("十分钟前最新头条示例"))
+        assertEquals("一小时前产业新闻示例", ranked[1].title)
+        assertEquals("三小时前科技快讯示例", ranked[2].title)
+        assertEquals("五小时前行业动态示例", ranked[3].title)
     }
 
     @Test

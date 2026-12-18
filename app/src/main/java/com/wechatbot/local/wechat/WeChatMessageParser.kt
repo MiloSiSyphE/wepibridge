@@ -15,13 +15,35 @@ data class ExtractedMessage(
     val sender: String,
     val messageContent: String,
     val quotedContent: String? = null,
-    val isQuoteReply: Boolean = false
-)
+    val isQuoteReply: Boolean = false,
+    val hasAtMeBadge: Boolean = false,
+    val hasQuoteMeBadge: Boolean = false,
+    val unreadBadgeCount: Int = 1,
+    val rawBadgePrefix: String = ""
+) {
+    /**
+     * True when the WeChat notification itself signaled a direct mention/reply-to-me badge
+     * on a single latest message (excluding multi-message unread aggregates and @所有人).
+     */
+    fun isSingleMessageDirectAlertToMe(): Boolean {
+        val lower = messageContent.lowercase()
+        val isMentionAll = lower.contains("@所有人") || lower.contains("@all")
+        if (isMentionAll) return false
+        if (hasQuoteMeBadge) return true
+        return hasAtMeBadge && unreadBadgeCount <= 1
+    }
+}
 
 object WeChatMessageParser {
 
     private val leadingBadgeRegex =
-        Regex("""^(?:\[\d+条\]|\[有人@我\]|\[\d+\s*messages?\]|\[You were mentioned\]|\s)+""")
+        Regex("""^(?:\[\d+条\]|\[有人@我\]|\[有人引用我\]|\[引用了我\]|\[有人回复我\]|\[回复了我\]|\[\d+\s*messages?\]|\[You were mentioned\]|\[Replied to you\]|\s)+""", RegexOption.IGNORE_CASE)
+    private val unreadCountBadgeRegex =
+        Regex("""\[(\d+)(?:条|\s*messages?)\]""", RegexOption.IGNORE_CASE)
+    private val atMeBadgeRegex =
+        Regex("""(?:\[有人@我\]|\[You were mentioned\])""", RegexOption.IGNORE_CASE)
+    private val quoteMeBadgeRegex =
+        Regex("""(?:\[有人引用我\]|\[引用了我\]|\[有人回复我\]|\[回复了我\]|\[Replied to you\])""", RegexOption.IGNORE_CASE)
     private val horizontalWhitespaceRegex = Regex("""[ \t\u000B\u000C]+""")
     private val newlineSpacingRegex = Regex(""" *\n *""")
     private val commandPunctuationRegex = Regex("""[\s。！!.?？]+""")
@@ -154,6 +176,15 @@ object WeChatMessageParser {
         val rawBody = chooseBestBody(payload)
             ?: return ExtractResult.Skip("群 [$groupName] 通知正文为空")
 
+        val leadingMatch = leadingBadgeRegex.find(rawBody)
+        val rawBadgePrefix = leadingMatch?.value?.trim().orEmpty()
+        val hasAtMeBadge = atMeBadgeRegex.containsMatchIn(rawBadgePrefix)
+        val hasQuoteMeBadge = quoteMeBadgeRegex.containsMatchIn(rawBadgePrefix)
+        val unreadBadgeCount = unreadCountBadgeRegex.find(rawBadgePrefix)
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.coerceAtLeast(1)
+            ?: 1
+
         val rawStrippedBody = rawBody.replace(leadingBadgeRegex, "").trim()
         val hasLeadingQuoteTag = leadingQuotePlaceholderRegex.containsMatchIn(rawStrippedBody)
         val strippedBody = rawStrippedBody.replace(leadingQuotePlaceholderRegex, "").trim()
@@ -181,7 +212,11 @@ object WeChatMessageParser {
                 sender = sender,
                 messageContent = messageContent,
                 quotedContent = quote.quotedContent,
-                isQuoteReply = hasLeadingQuoteTag || quote.isQuoteReply
+                isQuoteReply = hasLeadingQuoteTag || hasQuoteMeBadge || quote.isQuoteReply,
+                hasAtMeBadge = hasAtMeBadge,
+                hasQuoteMeBadge = hasQuoteMeBadge,
+                unreadBadgeCount = unreadBadgeCount,
+                rawBadgePrefix = rawBadgePrefix
             )
         )
     }

@@ -59,6 +59,7 @@ class ConfigRepository(context: Context) {
         }
 
         val webSearchEnabled = prefs.getBoolean(KEY_WEB_SEARCH_ENABLED, true)
+        val quotedImageVisionEnabled = prefs.getBoolean(KEY_QUOTED_IMAGE_VISION_ENABLED, true)
         val searchApiKey = prefs.getString(KEY_SEARCH_API_KEY, "")?.trim().orEmpty()
         val urlFetchEnabled = prefs.getBoolean(KEY_URL_FETCH_ENABLED, true)
 
@@ -116,6 +117,7 @@ class ConfigRepository(context: Context) {
             botEnabled = botEnabled,
             defaultAllowNewGroups = defaultAllowNewGroups,
             webSearchEnabled = webSearchEnabled,
+            quotedImageVisionEnabled = quotedImageVisionEnabled,
             searchApiKey = searchApiKey,
             urlFetchEnabled = urlFetchEnabled,
             emailConfig = emailConfig,
@@ -140,6 +142,7 @@ class ConfigRepository(context: Context) {
             .putBoolean(KEY_BOT_ENABLED, config.botEnabled)
             .putBoolean(KEY_DEFAULT_ALLOW_NEW_GROUPS, config.defaultAllowNewGroups)
             .putBoolean(KEY_WEB_SEARCH_ENABLED, config.webSearchEnabled)
+            .putBoolean(KEY_QUOTED_IMAGE_VISION_ENABLED, config.quotedImageVisionEnabled)
             .putString(KEY_SEARCH_API_KEY, config.searchApiKey.trim())
             .putBoolean(KEY_URL_FETCH_ENABLED, config.urlFetchEnabled)
             .apply()
@@ -189,6 +192,10 @@ class ConfigRepository(context: Context) {
         prefs.edit().putBoolean(KEY_WEB_SEARCH_ENABLED, enabled).apply()
     }
 
+    fun setQuotedImageVisionEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_QUOTED_IMAGE_VISION_ENABLED, enabled).apply()
+    }
+
     fun resetDefaults(): BotConfig {
         val defaults = BotConfig()
         save(defaults)
@@ -212,6 +219,7 @@ class ConfigRepository(context: Context) {
         private const val KEY_BOT_ENABLED = "bot_enabled"
         private const val KEY_DEFAULT_ALLOW_NEW_GROUPS = "default_allow_new_groups"
         private const val KEY_WEB_SEARCH_ENABLED = "web_search_enabled"
+        private const val KEY_QUOTED_IMAGE_VISION_ENABLED = "quoted_image_vision_enabled"
         private const val KEY_SEARCH_API_KEY = "search_api_key"
         private const val KEY_URL_FETCH_ENABLED = "url_fetch_enabled"
         private const val KEY_EMAIL_ENABLED = "email_enabled"
